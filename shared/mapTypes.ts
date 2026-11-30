@@ -40,6 +40,12 @@ export interface MapGrace {
   z: number;
   /** Shown in menus and on the map. */
   name: string;
+  /**
+   * The grace inside a boss's arena. It has no ward, is never lit by walking past it while the boss lives (only by
+   * defeating the boss), and can only be rested at while the boss is down. Travelling to it while the boss lives
+   * puts you inside the arena, in the fight. See shared/arena.ts and SPEC.md.
+   */
+  boss?: boolean;
 }
 
 export interface MapZone {
@@ -67,6 +73,21 @@ export interface MapPropBatch {
   tilt?: number;
 }
 
+/**
+ * The glowing computer-science pieces the browser builds itself rather than loading from a model file. Each also
+ * has its colliders in MapData.colliders. See shared/layout.ts for what each one looks like.
+ */
+export type MapRelicKind = 'obelisk' | 'monolith' | 'fallenMonolith' | 'runeDisc' | 'chalkboard';
+
+export interface MapRelic {
+  kind: MapRelicKind;
+  x: number;
+  z: number;
+  /** The way its front faces: (sin yaw, cos yaw). */
+  yaw: number;
+  scale: number;
+}
+
 export interface MapData {
   version: number;
   bounds: MapBounds;
@@ -90,4 +111,6 @@ export interface MapData {
    * one inside the map also has a collider over its steep part. Ones outside the map are only horizon.
    */
   hills?: number[];
+  /** Procedural glowing pieces: obelisks, server monoliths, rune discs, the chalkboard. */
+  relics?: MapRelic[];
 }

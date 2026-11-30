@@ -2,7 +2,7 @@ import { useId, useSyncExternalStore, type ReactElement } from 'react';
 import { getInputDevice, subscribeInputDevice, type InputDevice } from '../game/inputDevice';
 
 export type InputAction =
-  | 'move' | 'look' | 'run' | 'jump' | 'roll' | 'attack' | 'potion' | 'interact' | 'lock' | 'zoom' | 'map' | 'pause' | 'confirm';
+  | 'move' | 'look' | 'run' | 'jump' | 'roll' | 'attack' | 'heavy' | 'potion' | 'interact' | 'lock' | 'zoom' | 'map' | 'pause' | 'confirm';
 
 /**
  * Controller buttons by what they do in menus, for hint bars.
@@ -59,6 +59,11 @@ const GLYPHS: Record<InputAction, Record<InputDevice, Glyph[]>> = {
     keyboard: [glyph('mouse_left', 'Left click')],
     playstation: [glyph('playstation_trigger_r1', 'R1')],
     xbox: [glyph('xbox_rb', 'RB')],
+  },
+  heavy: {
+    keyboard: [glyph('mouse_right', 'Right click'), glyph('keyboard_f', 'F')],
+    playstation: [drawn('r2', 'R2')],
+    xbox: [drawn('rt', 'RT')],
   },
   potion: {
     keyboard: [glyph('keyboard_1', '1')],

@@ -101,9 +101,14 @@ export function isAllowedOrigin(req: IncomingMessage): boolean {
   return !!origin && ALLOWED_ORIGINS.has(origin);
 }
 
-/** Blocks state-changing requests that a browser reports as coming from another site. */
+/**
+ * Blocks state-changing requests that a browser reports as coming from another site. Besides Origin, modern browsers
+ * send Sec-Fetch-Site, which a page can't set: anything but 'same-origin' (another site, or a sibling subdomain)
+ * is refused. Clients that send neither header (scripts, older browsers) still need the XSRF token to get anywhere.
+ */
 export function rejectCrossOrigin(req: Request, res: Response, next: NextFunction): void {
-  if (req.headers.origin && !isAllowedOrigin(req)) {
+  const fetchSite = req.headers['sec-fetch-site'];
+  if ((req.headers.origin && !isAllowedOrigin(req)) || (fetchSite !== undefined && fetchSite !== 'same-origin')) {
     res.status(403).json({ error: 'That request was blocked. Reload the page and try again.' });
     return;
   }

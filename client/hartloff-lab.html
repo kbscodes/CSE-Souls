@@ -1,0 +1,25 @@
+<!doctype html>
+<!-- A development tool for looking at Hartlof The Bull, the professor bull boss, and every one of its poses.
+     Only the Vite dev server serves it: open http://localhost:5173/hartloff-lab.html. Not part of the production build. -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Hartlof lab</title>
+    <style>
+      html, body { margin: 0; height: 100%; background: #111; color: #eee; font: 13px sans-serif; overflow: hidden; }
+      canvas { display: block; width: 100vw; height: 100vh; }
+      #bar { position: fixed; top: 6px; left: 6px; right: 6px; display: flex; flex-wrap: wrap; gap: 4px; }
+      #info { position: fixed; bottom: 6px; left: 6px; font: 12px monospace; color: #cdb; white-space: pre; }
+      #plates { position: fixed; inset: 0; pointer-events: none; }
+      button { font: inherit; padding: 3px 7px; background: #2a2622; color: #eed; border: 1px solid #554; cursor: pointer; }
+      button.on { background: #5a4420; }
+    </style>
+  </head>
+  <body>
+    <canvas id="view"></canvas>
+    <div id="plates"></div>
+    <div id="bar"></div>
+    <div id="info"></div>
+    <script type="module" src="/src/game/hartloffLab.ts"></script>
+  </body>
+</html>

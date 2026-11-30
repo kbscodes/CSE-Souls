@@ -10,30 +10,24 @@ import { createWorld } from './world';
  * screenshot scripts call.
  */
 
-/** Named camera spots: eye x, y, z, then the point it looks at. */
+/** Named camera spots: eye x, y, z, then the point it looks at. The demo's small woods, south to north. */
 const VIEWS: Record<string, [number, number, number, number, number, number]> = {
-  spawn: [0, 2.2, 183, 0, 8, 60],
-  shrine: [12, 2.4, 165, -2, 3, 190],
-  meadow: [-48, 2.2, 150, 18, 5, 100],
-  road: [-1, 2.2, 25, 2, 8, -100],
-  village: [2, 2.2, 104, -18, 3, 60],
-  chapel: [-12, 2.4, 46, -35, 2, 45],
-  forestEdge: [46, 2.2, 66, 90, 6, 55],
-  deepForest: [112, 2.0, 38, 140, 6, 16],
-  clearing: [131, 2.2, 21, 152, 3, 8],
-  hutChest: [189, 2.0, -30, 190, 0.8, -41],
-  hutOutside: [178, 3, -20, 190, 3, -40],
-  gateOutside: [0, 2.2, -70, 0, 9, -100],
-  gateThrough: [0, 2.0, -96.5, 0, 3, -150],
-  yard: [-7, 2.4, -117, 2, 10, -168],
-  yardEast: [20, 2.4, -130, 74, 7, -168],
-  citadelChest: [72, 2.0, -162, 72, 0.6, -170],
-  hamletChest: [-30, 1.8, 47, -35, 0.6, 45],
-  flats: [24, 2.2, -8, -5, 6, -100],
-  closedWest: [-40, 2.2, 8, -110, 5, 8],
-  closedEast: [40, 2.2, -92, 110, 8, -125],
-  arena: [-112, 4, 166, -150, 2, 160],
-  overview: [0, 340, 60, 0, 0, -30],
+  // Wanderer's Hearth, looking north up the road through the arch.
+  spawn: [0, 2.2, 108, 0, 6, 60],
+  hearth: [14, 6, 118, 0, 1, 94],
+  road: [1.5, 2.2, 66, 0, 4, -20],
+  // The side clearings.
+  grove: [-28, 2.4, 45, -50, 2, 44],
+  hollow: [28, 2.4, 14, 48, 3, 10],
+  cairn: [6, 2.2, -6, -6, 2, -16],
+  camp: [-30, 2.4, -40, -48, 1.5, -48],
+  tower: [30, 2.4, -50, 52, 5, -62],
+  // Mistgate and the arena.
+  mistgate: [0, 2.2, -62, 0, 6, -100],
+  gateInside: [0, 2.0, -104, 0, 3, -60],
+  arena: [0, 6, -100, 0, 2, -150],
+  lectern: [0, 2.4, -140, 0, 6, -165],
+  overview: [0, 300, -20, 0, 0, -24],
 };
 
 const canvas = document.getElementById('view') as HTMLCanvasElement;
@@ -208,6 +202,12 @@ function bakeTopDown({ width, height, sun, propsOnly = false, shadows = true, ma
   // A grid this fine turns the PS1 vertex wobble off.
   snapUniform.value.set(1e6, 1e6);
   const { ground, hills, sun: light } = world.prepareTopDown(new THREE.Vector3(...sun));
+  // Aimed at the middle of the map, so the shadow box above covers all of it.
+  const middle = new THREE.Vector3((minX + maxX) / 2, 0, (minZ + maxZ) / 2);
+  light.target.position.copy(middle);
+  light.target.updateMatrixWorld();
+  light.position.copy(middle).addScaledVector(new THREE.Vector3(...sun).normalize(), 900);
+  light.updateMatrixWorld();
   const meshes: THREE.Mesh[] = [];
   world.scene.traverse((object) => {
     if ((object as THREE.Mesh).isMesh) meshes.push(object as THREE.Mesh);
@@ -223,7 +223,9 @@ function bakeTopDown({ width, height, sun, propsOnly = false, shadows = true, ma
     light.shadow.mapSize.set(8192, 8192);
     light.shadow.bias = -0.0004;
     light.shadow.normalBias = 0.06;
-    Object.assign(light.shadow.camera, { left: -440, right: 440, top: 440, bottom: -440, near: 50, far: 2000 });
+    // Just big enough for the map: the shadow map's pixels go where the map is.
+    const reach = Math.hypot(maxX - minX, maxZ - minZ) / 2 + 30;
+    Object.assign(light.shadow.camera, { left: -reach, right: reach, top: reach, bottom: -reach, near: 50, far: 2000 });
     light.shadow.camera.updateProjectionMatrix();
     // The ground's mountains would throw shadows across the whole map, and thin trunks streak it.
     for (const mesh of meshes) mesh.castShadow = mesh !== ground && !/^tree_/.test(mesh.name);
@@ -269,7 +271,7 @@ declare global {
       /** The world itself, so that a test can call its chest functions directly. */
       world: typeof world;
       bakeTopDown: typeof bakeTopDown;
-      mapData: () => Pick<typeof MAP, 'bounds' | 'road' | 'trails' | 'zones' | 'graces' | 'spawn' | 'props' | 'hills' | 'camps'>;
+      mapData: () => Pick<typeof MAP, 'version' | 'bounds' | 'road' | 'trails' | 'zones' | 'graces' | 'spawn' | 'props' | 'hills' | 'camps' | 'colliders' | 'relics' | 'chests'>;
       views: string[];
       ready: Promise<void>;
     };
@@ -316,7 +318,21 @@ window.lab = {
   },
   world,
   bakeTopDown,
-  mapData: () => ({ bounds: MAP.bounds, road: MAP.road, trails: MAP.trails, zones: MAP.zones, graces: MAP.graces, spawn: MAP.spawn, props: MAP.props, hills: MAP.hills, camps: MAP.camps }),
+  mapData: () => ({
+    version: MAP.version,
+    bounds: MAP.bounds,
+    road: MAP.road,
+    trails: MAP.trails,
+    zones: MAP.zones,
+    graces: MAP.graces,
+    spawn: MAP.spawn,
+    props: MAP.props,
+    hills: MAP.hills,
+    camps: MAP.camps,
+    colliders: MAP.colliders,
+    relics: MAP.relics,
+    chests: MAP.chests,
+  }),
   views: Object.keys(VIEWS),
   ready: world.ready,
 };

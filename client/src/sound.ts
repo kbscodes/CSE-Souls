@@ -127,10 +127,67 @@ const GAME_SFX = {
   'boss-fireball-hit': { takes: 2, gain: 0.95, pitch: 0.05 },
   'boss-stomp': { takes: 1, gain: 0.95, pitch: 0.03 },
   'boss-death': { takes: 1, gain: 1, pitch: 0 },
+  // The classroom demo: the golden fog gate and Hartlof The Bull's new moves. Built by tools/build-demo-sfx.py as WAV.
+  'fog-enter': { takes: 1, gain: 0.75, pitch: 0.02, ext: 'wav' },
+  'fog-hum': { takes: 1, gain: 0.3, pitch: 0, ext: 'wav' },
+  'fog-seal': { takes: 1, gain: 0.85, pitch: 0.02, ext: 'wav' },
+  'fog-clear': { takes: 1, gain: 0.75, pitch: 0.02, ext: 'wav' },
+  'boss-name-reveal': { takes: 1, gain: 0.8, pitch: 0, ext: 'wav' },
+  'boss-gravity-charge': { takes: 1, gain: 0.8, pitch: 0.03, ext: 'wav' },
+  'boss-gravity-pull': { takes: 1, gain: 0.55, pitch: 0, ext: 'wav' },
+  'boss-gravity-burst': { takes: 1, gain: 1, pitch: 0.03, ext: 'wav' },
+  'boss-rain-cast': { takes: 1, gain: 0.8, pitch: 0.03, ext: 'wav' },
+  'boss-glyph-impact': { takes: 3, gain: 0.5, pitch: 0.09, ext: 'wav', voices: 8 },
+  'boss-dive-launch': { takes: 1, gain: 0.85, pitch: 0.03, ext: 'wav' },
+  'boss-dive-fall': { takes: 1, gain: 0.8, pitch: 0.02, ext: 'wav' },
+  'boss-dive-impact': { takes: 1, gain: 1, pitch: 0.02, ext: 'wav' },
+  'boss-fork-launch': { takes: 1, gain: 0.7, pitch: 0.04, ext: 'wav' },
+  'boss-fork-split': { takes: 1, gain: 0.55, pitch: 0.08, ext: 'wav', voices: 6 },
+  'boss-phase-shift': { takes: 1, gain: 1, pitch: 0, ext: 'wav' },
+  'boss-respawn': { takes: 1, gain: 0.9, pitch: 0, ext: 'wav' },
+  // Heavy attacks (SPEC2.md section 3.8). Built by tools/build-heavy-sfx.py as WAV. Names are fixed: the heavy
+  // effects call the helpers below (heavyWindup and the rest), which pick from these.
+  'heavy-windup-heavy': { takes: 1, gain: 0.7, pitch: 0.03, ext: 'wav' },
+  'heavy-windup-blade': { takes: 1, gain: 0.65, pitch: 0.03, ext: 'wav' },
+  'heavy-windup-bow': { takes: 1, gain: 0.6, pitch: 0.03, ext: 'wav' },
+  'heavy-windup-magic': { takes: 1, gain: 0.6, pitch: 0.03, ext: 'wav' },
+  'heavy-charge-loop': { takes: 1, gain: 0.4, pitch: 0, ext: 'wav' },
+  'heavy-charged': { takes: 1, gain: 0.7, pitch: 0.02, ext: 'wav' },
+  'heavy-release-slam': { takes: 1, gain: 1, pitch: 0.03, ext: 'wav' },
+  'heavy-release-wave': { takes: 1, gain: 0.9, pitch: 0.03, ext: 'wav' },
+  'heavy-release-pierce': { takes: 1, gain: 0.9, pitch: 0.03, ext: 'wav' },
+  'heavy-release-beam': { takes: 1, gain: 0.9, pitch: 0.02, ext: 'wav' },
+  'heavy-release-swarm': { takes: 1, gain: 0.8, pitch: 0.04, ext: 'wav' },
+  'heavy-release-whirl': { takes: 1, gain: 0.85, pitch: 0.03, ext: 'wav' },
+  'heavy-impact-heavy': { takes: 2, gain: 1, pitch: 0.04, ext: 'wav' },
+  'heavy-impact-blade': { takes: 2, gain: 0.9, pitch: 0.05, ext: 'wav' },
+  'heavy-impact-arcane': { takes: 2, gain: 0.85, pitch: 0.05, ext: 'wav' },
+  // The boss's awakening (SPEC2.md section 6). Built by tools/build-awaken-sfx.py as WAV.
+  'boss-awaken-gather': { takes: 1, gain: 0.95, pitch: 0, ext: 'wav' },
+  'boss-awaken-launch': { takes: 1, gain: 1, pitch: 0, ext: 'wav' },
+  'boss-awaken-fall': { takes: 1, gain: 0.85, pitch: 0, ext: 'wav' },
+  'boss-awaken-crash': { takes: 1, gain: 1, pitch: 0, ext: 'wav' },
+  'boss-awaken-aura': { takes: 1, gain: 0.35, pitch: 0, ext: 'wav' },
 } as const;
 
+/** One GAME_SFX entry. ext defaults to mp3; voices to MAX_VOICES_PER_SOUND. */
+interface GameSfxEntry {
+  takes: number;
+  gain: number;
+  pitch: number;
+  ext?: string;
+  voices?: number;
+}
+
 /** The sounds made to loop. startLoop plays them until told to stop. */
-export type LoopName = 'boss-stunned-loop' | 'boss-charge-rumble' | 'boss-fireball-fly';
+export type LoopName =
+  | 'boss-stunned-loop'
+  | 'boss-charge-rumble'
+  | 'boss-fireball-fly'
+  | 'fog-hum'
+  | 'boss-gravity-pull'
+  | 'heavy-charge-loop'
+  | 'boss-awaken-aura';
 
 export interface LoopOptions {
   /** World position. Leave these out for a loop that belongs to you. */
@@ -166,7 +223,10 @@ interface LoopVoice {
 const GAME_PRELOAD: readonly GameSfxName[] = [
   'swing-light', 'swing-heavy', 'hit-flesh', 'hit-heavy', 'hit-metal', 'kill-sting', 'kill-thud', 'dodge-roll', 'footstep-dirt',
   'dust-collect', 'magic-impact', 'cast-magic', 'arrow-hit', 'bow-release', 'hit-player', 'potion-drink', 'respawn',
-  'wind-heavy', 'binary-glitch',
+  'wind-heavy', 'binary-glitch', 'fog-enter', 'fog-seal', 'fog-hum', 'boss-name-reveal',
+  'heavy-windup-heavy', 'heavy-windup-blade', 'heavy-windup-bow', 'heavy-windup-magic', 'heavy-charge-loop', 'heavy-charged',
+  'heavy-release-slam', 'heavy-release-wave', 'heavy-release-pierce', 'heavy-release-beam', 'heavy-release-swarm',
+  'heavy-release-whirl', 'heavy-impact-heavy', 'heavy-impact-blade', 'heavy-impact-arcane',
 ];
 
 /** Loaded only once a boss fight begins: half a megabyte of sounds most visits never need. */
@@ -176,36 +236,118 @@ const PRELOAD_GROUPS = {
     'crit-bow-slowmo', 'crit-bow-release', 'crit-arrow-fly', 'crit-arrow-impact', 'crit-magic-gather', 'crit-magic-blast',
     'boss-stance-break', 'boss-stunned-loop', 'boss-roar', 'boss-snort', 'boss-hoof', 'boss-charge-rumble', 'boss-leap-land',
     'boss-fireball-launch', 'boss-fireball-fly', 'boss-fireball-hit', 'boss-stomp', 'boss-death', 'wind-heavy', 'swing-heavy',
+    'binary-glitch', 'fog-enter', 'fog-seal', 'fog-clear', 'fog-hum', 'boss-name-reveal', 'boss-gravity-charge',
+    'boss-gravity-pull', 'boss-gravity-burst', 'boss-rain-cast', 'boss-glyph-impact', 'boss-dive-launch', 'boss-dive-fall',
+    'boss-dive-impact', 'boss-fork-launch', 'boss-fork-split', 'boss-phase-shift', 'boss-respawn',
+    'boss-awaken-gather', 'boss-awaken-launch', 'boss-awaken-fall', 'boss-awaken-crash', 'boss-awaken-aura',
   ],
 } as const satisfies Record<string, readonly GameSfxName[]>;
+
+/** Which windup, release and impact sounds each heavy uses, by HeavyId (shared/combat.ts). */
+const HEAVY_SOUNDS: readonly { windup: GameSfxName; release: GameSfxName; impact: GameSfxName }[] = [
+  { windup: 'heavy-windup-heavy', release: 'heavy-release-slam', impact: 'heavy-impact-heavy' },
+  { windup: 'heavy-windup-blade', release: 'heavy-release-wave', impact: 'heavy-impact-blade' },
+  { windup: 'heavy-windup-bow', release: 'heavy-release-pierce', impact: 'heavy-impact-blade' },
+  { windup: 'heavy-windup-magic', release: 'heavy-release-beam', impact: 'heavy-impact-arcane' },
+  { windup: 'heavy-windup-magic', release: 'heavy-release-swarm', impact: 'heavy-impact-arcane' },
+  { windup: 'heavy-windup-magic', release: 'heavy-release-whirl', impact: 'heavy-impact-arcane' },
+];
+/** Seconds before the awakening's crash that its falling whistle starts, at the latest. */
+const AWAKEN_FALL_LEAD = 3.6;
 export type PreloadGroup = keyof typeof PRELOAD_GROUPS;
 
 /*
- * The boss music: three stems of one 24-bar loop (low, main, high) plus four one-shots. The numbers are
- * copied from public/audio/music/boss/boss-music.json, measured when the files were built.
+ * The boss music: four layers of one 16-bar loop at 150 BPM (low, main, high, and p2 for phase two) plus four
+ * one-shots, all original and synthesized by tools/build-boss-theme.py. The loop numbers and file names come from
+ * public/audio/music/boss/boss-music.json (fetched once, at the first boss preload or fight); the constants below
+ * match the shipped files and are used if the json can't be read.
  */
-const BOSS_TRACK = {
-  loopStart: 0.5,
-  loopEnd: 51.928571,
-  bar: 2.142857142857143,
+interface BossTrack {
+  loopStart: number;
+  loopEnd: number;
+  bar: number;
   /** The first downbeat sits this far after loopStart. */
-  firstBeat: 0.004399,
+  firstBeat: number;
   /** Where the intro's big hit lands, which is where the loops' first downbeat goes. */
-  introHitAt: 4.290113,
+  introHitAt: number;
+  /** In the index order below: low, main, high, p2, intro, stinger, outro, victory. */
+  urls: readonly string[];
+}
+const BOSS_DIR = '/audio/music/boss/';
+const BOSS_JSON = `${BOSS_DIR}boss-music.json`;
+/** Index order matters: 0-3 are the loop layers, the rest one-shots. */
+const BOSS_KEYS = ['low', 'main', 'high', 'p2', 'intro', 'stinger', 'outro', 'victory'] as const;
+const BOSS_DEFAULT_FILES: Record<(typeof BOSS_KEYS)[number], string> = {
+  low: 'boss-low.m4a',
+  main: 'boss-main.m4a',
+  high: 'boss-high.m4a',
+  p2: 'boss-p2.m4a',
+  intro: 'boss-intro.m4a',
+  stinger: 'boss-stinger-stun.m4a',
+  outro: 'boss-outro.m4a',
+  victory: 'boss-victory.m4a',
 };
-const BOSS_LOOP_SECONDS = BOSS_TRACK.loopEnd - BOSS_TRACK.loopStart;
-/** Index order matters: 0-2 are the loop layers, the rest one-shots. */
-const BOSS_FILES = ['low', 'main', 'high', 'intro', 'stinger-stun', 'outro', 'victory'] as const;
-const BOSS_URLS = BOSS_FILES.map((name) => `/audio/music/boss/boss-${name}.mp3`);
-const BOSS_LEVEL = [1, 0.9, 0.85, 0.9, 1, 1, 0.8];
+const BOSS_DEFAULT: BossTrack = {
+  loopStart: 0.5,
+  loopEnd: 26.1,
+  bar: 1.6,
+  firstBeat: 0,
+  introHitAt: 3.3,
+  urls: BOSS_KEYS.map((key) => BOSS_DIR + BOSS_DEFAULT_FILES[key]),
+};
+/** A plain file name next to the json, nothing that could point elsewhere. */
+const BOSS_FILE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,80}\.(m4a|mp3|ogg)$/;
+const BOSS_LEVEL = [1, 1, 1, 1, 0.9, 1, 1, 0.9];
 const LOW = 0;
 const MAIN = 1;
 const HIGH = 2;
-const INTRO = 3;
-const STINGER = 4;
-const OUTRO = 5;
-const VICTORY = 6;
-/** A touch over the playlist, since the stems were mastered about as loud and a boss should feel bigger. */
+const P2 = 3;
+const INTRO = 4;
+const STINGER = 5;
+const OUTRO = 6;
+const VICTORY = 7;
+/** The loop layers that may not be missing: without these there is no fight music. */
+const REQUIRED_LAYERS = [LOW, MAIN, HIGH];
+
+let bossTrack: BossTrack = BOSS_DEFAULT;
+let bossTrackLoad: Promise<BossTrack> | null = null;
+
+function finiteIn(value: unknown, low: number, high: number): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= low && value <= high;
+}
+
+/** Checks the json's numbers and names, and falls back to the built-in ones for anything that looks wrong. */
+function parseBossTrack(data: unknown): BossTrack {
+  if (!data || typeof data !== 'object') return BOSS_DEFAULT;
+  const json = data as Record<string, unknown>;
+  if (json.version !== 2) return BOSS_DEFAULT;
+  const { loopStart, loopEnd, barSeconds, firstBeatAfterLoopStart, introHitAt } = json;
+  if (!finiteIn(loopStart, 0, 10) || !finiteIn(loopEnd, 1, 600) || loopEnd - loopStart < 1) return BOSS_DEFAULT;
+  if (!finiteIn(barSeconds, 0.25, 10) || !finiteIn(introHitAt, 0, 60)) return BOSS_DEFAULT;
+  const firstBeat = finiteIn(firstBeatAfterLoopStart, 0, barSeconds) ? firstBeatAfterLoopStart : 0;
+  const files = (json.files && typeof json.files === 'object' ? json.files : {}) as Record<string, unknown>;
+  const urls = BOSS_KEYS.map((key) => {
+    const name = files[key];
+    return BOSS_DIR + (typeof name === 'string' && BOSS_FILE_NAME.test(name) ? name : BOSS_DEFAULT_FILES[key]);
+  });
+  return { loopStart, loopEnd, bar: barSeconds, firstBeat, introHitAt, urls };
+}
+
+/** Fetches boss-music.json once. Always resolves, to the built-in numbers if the fetch fails. */
+function loadBossTrack(): Promise<BossTrack> {
+  if (!bossTrackLoad) {
+    bossTrackLoad = fetch(BOSS_JSON, { credentials: 'same-origin' })
+      .then((response) => (response.ok ? response.json() : null))
+      .then(parseBossTrack, () => BOSS_DEFAULT)
+      .then((track) => {
+        bossTrack = track;
+        return track;
+      });
+  }
+  return bossTrackLoad;
+}
+
+/** Louder than the playlist (it sits at 0.38 and is mastered quieter), since a boss should feel bigger. */
 const BOSS_MUSIC_VOLUME = 0.42;
 const STUN_DUCK = 0.4;
 const STUN_LOWPASS = 500;
@@ -228,6 +370,13 @@ const ECHO_PLACES: Record<EchoPlace, { seconds: number; darkness: number; bounce
 
 const MAX_VOICES = 24;
 const MAX_VOICES_PER_SOUND = 4;
+/** Glyph landings in a burst: at most this many start inside GLYPH_WINDOW seconds, the rest are dropped. */
+const GLYPH_BURST = 6;
+const GLYPH_WINDOW = 0.1;
+/** Seconds before a Stack Overflow's impact that the falling scream starts. */
+const DIVE_FALL_LEAD = 1.3;
+/** A gravity pull loop that never got its collapse stops by itself after this long. */
+const PULL_LOOP_LIMIT_MS = 5000;
 /** Same sound twice inside this gap is one sound, or it just gets louder and phasey. */
 const RETRIGGER_SECONDS = 0.035;
 /** Meters at which a positional sound starts to fall off, and where it is gone. */
@@ -252,6 +401,12 @@ class SoundEngine {
   private listeners = new Set<Listener>();
   private lastHoverAt = 0;
   private masterGain: GainNode | null = null;
+  /** music, boss music and ambience -> musicBus -> master. Game and UI sounds -> sfxBus -> master. */
+  private musicBus: GainNode | null = null;
+  private sfxBus: GainNode | null = null;
+  /** The Audio settings' Music and Sound effects levels, 0 to 1. client/src/settings.ts saves them, not this. */
+  private musicLevel = 1;
+  private sfxLevel = 1;
   private readonly echoes = new Map<EchoPlace, ConvolverNode>();
   private backdropFilter: BiquadFilterNode | null = null;
   private backdropDuck: GainNode | null = null;
@@ -269,6 +424,11 @@ class SoundEngine {
   private placePan = 0;
   /** True while boss music has the playlist faded out. */
   private playlistHeld = false;
+  /** The Gravity Well's pull, from its hit to its collapse. */
+  private gravityPull: LoopHandle | null = null;
+  private gravityPullTimer = 0;
+  /** Context times of the latest glyph landings, oldest first, for glyphImpact's burst limit. */
+  private readonly glyphTimes: number[] = [];
 
   enabled = readChoice() === 'on';
 
@@ -325,6 +485,26 @@ class SoundEngine {
     if (this.masterGain) this.masterGain.gain.value = this.userVolume;
   }
 
+  /** The Audio setting "Music", 0 to 1: the playlist, the boss music and the ambience. settings.ts saves it. */
+  get musicVolume(): number {
+    return this.musicLevel;
+  }
+
+  setMusicVolume(volume: number): void {
+    this.musicLevel = clamp01(volume);
+    if (this.musicBus) this.musicBus.gain.value = this.musicLevel;
+  }
+
+  /** The Audio setting "Sound effects", 0 to 1: every game and menu sound. settings.ts saves it. */
+  get sfxVolume(): number {
+    return this.sfxLevel;
+  }
+
+  setSfxVolume(volume: number): void {
+    this.sfxLevel = clamp01(volume);
+    if (this.sfxBus) this.sfxBus.gain.value = this.sfxLevel;
+  }
+
   /**
    * For the game's Click to Play: turns sound on if this browser never chose. A saved "off" stays
    * off. It isn't saved as "on", so the next visit to the site still starts quiet until the next
@@ -351,7 +531,11 @@ class SoundEngine {
   preloadGroup(group: PreloadGroup): void {
     if (!this.context) return;
     this.preloadGame(PRELOAD_GROUPS[group]);
-    if (group === 'boss') BOSS_URLS.forEach((url) => void this.loadBuffer(url));
+    if (group === 'boss') {
+      void loadBossTrack().then((track) => {
+        if (this.context) track.urls.forEach((url) => void this.loadBuffer(url));
+      });
+    }
   }
 
   /** Where the ears are. Call once a frame with the camera's or player's position and yaw. */
@@ -426,6 +610,8 @@ class SoundEngine {
 
   /** Stops every loop, for leaving the game. */
   stopLoops(): void {
+    window.clearTimeout(this.gravityPullTimer);
+    this.gravityPull = null;
     for (const voice of this.loops) {
       voice.stopped = true;
       this.releaseLoop(voice, 0.1);
@@ -505,7 +691,7 @@ class SoundEngine {
   playGame(name: GameSfxName, options: GameSoundOptions = {}): void {
     const context = this.context;
     if (!this.enabled || !context || context.state !== 'running' || !this.gameCompressor) return;
-    const entry: { takes: number; gain: number; pitch: number } = GAME_SFX[name];
+    const entry: GameSfxEntry = GAME_SFX[name];
 
     const positional = this.place(options.x, options.z);
     if (positional <= 0) return;
@@ -515,7 +701,7 @@ class SoundEngine {
     const startAt = now + Math.max(0, options.delay ?? 0);
     const since = startAt - (this.lastPlayed.get(name) ?? -1);
     const running = this.voicesPerSound.get(name) ?? 0;
-    if (since < RETRIGGER_SECONDS || running >= MAX_VOICES_PER_SOUND || this.voices >= MAX_VOICES) return;
+    if (since < RETRIGGER_SECONDS || running >= (entry.voices ?? MAX_VOICES_PER_SOUND) || this.voices >= MAX_VOICES) return;
     this.lastPlayed.set(name, startAt);
 
     let take = 1;
@@ -645,12 +831,241 @@ class SoundEngine {
     this.preloadGroup('boss');
   }
 
-  /** A windup starting: a roar before the big moves, a snort before the quick ones, over a breath of air. */
+  /**
+   * A windup starting, for every move by name (BossMoveName in shared/boss.ts). The first five: a roar before the
+   * big moves, a snort before the quick ones, over a breath of air. Stack Overflow's take-off and fall are
+   * scheduled separately by bossDive.
+   */
   bossTell(move: string, at: GameSoundOptions): void {
+    switch (move) {
+      case 'gravityWell':
+        this.playGame('boss-gravity-charge', { ...at, duck: 0.3 });
+        this.playGame('boss-snort', { ...at, volume: 0.6, pitch: 0.8 });
+        return;
+      case 'binaryRain':
+        this.playGame('boss-rain-cast', { ...at, duck: 0.35 });
+        return;
+      case 'ascend':
+        // The awakening (SPEC2.md section 6): the roar and the gathering. Its launch and fall come from 'bossLaunch'.
+        this.bossAwakenGather(at);
+        this.playGame('boss-roar', { ...at, pitch: 0.78, volume: 0.7 });
+        return;
+      case 'meteorDive':
+        this.playGame('boss-snort', at);
+        this.playGame('wind-heavy', { ...at, pitch: 0.48, volume: 0.7, delay: 0.1 });
+        return;
+      case 'forkBomb':
+        this.playGame('boss-snort', at);
+        this.playGame('crit-charge', { ...at, pitch: 1.3, volume: 0.45, delay: 0.1 });
+        return;
+      default:
+        break;
+    }
     if (move === 'charge' || move === 'leap' || move === 'fireballs') this.playGame('boss-roar', { ...at, duck: 0.4 });
     else this.playGame('boss-snort', at);
     this.playGame('wind-heavy', { ...at, pitch: 0.55, volume: 0.6, delay: 0.05 });
     if (move === 'leap' || move === 'stomp') this.playGame('swing-heavy', { ...at, pitch: 0.45, volume: 0.6, delay: 0.25 });
+  }
+
+  /**
+   * The sound of a move's hit, for all ten moves. The first five are the sounds GameClient's old if-chain played.
+   * Camera shake stays with the caller. A Gravity Well starts its pull loop here, at the well, and bossPulse ends it.
+   */
+  bossHitFor(move: string, at: GameSoundOptions): void {
+    switch (move) {
+      case 'swipe':
+        this.bossSwipe(at);
+        return;
+      case 'charge':
+        // The gallop's rumble is a loop that runs with the charge, from creatures.ts.
+        this.playGame('wind-heavy', { ...at, pitch: 0.5 });
+        return;
+      case 'leap':
+        this.bossLand(at, 1);
+        return;
+      case 'fireballs':
+        this.bossFireLaunch(at);
+        return;
+      case 'stomp':
+        this.bossLand(at, 0.8);
+        return;
+      case 'gravityWell':
+        this.bossLand(at, 0.8);
+        this.startGravityPull(at);
+        return;
+      case 'binaryRain':
+        // The tell carried the sound; the glyphs make their own as they land.
+        return;
+      case 'ascend':
+        // The awakening's crash. The music's own change is bossMusic.phaseTwo(), called by GameClient.
+        this.bossAwakenCrash(at);
+        return;
+      case 'meteorDive':
+        this.playGame('boss-dive-impact', { ...at, duck: 1 });
+        return;
+      case 'forkBomb':
+        this.playGame('boss-fork-launch', at);
+        return;
+      default:
+        this.bossLand(at, 0.8);
+    }
+  }
+
+  /** A move's later blow (bossPulse). A Gravity Well collapsing: the pull stops and it bursts, or fizzles at radius 0. */
+  bossPulse(move: string, at: GameSoundOptions, radius: number): void {
+    if (move !== 'gravityWell') return;
+    this.stopGravityPull(0.12);
+    if (radius > 0) this.playGame('boss-gravity-burst', { ...at, duck: 1 });
+    else this.playGame('boss-fork-split', { ...at, volume: 0.4, pitch: 0.7 });
+  }
+
+  private startGravityPull(at: GameSoundOptions): void {
+    this.stopGravityPull(0.1);
+    const pull = this.startLoop('boss-gravity-pull', { x: at.x, z: at.z, volume: at.volume });
+    this.gravityPull = pull;
+    // Safety: a collapse that never arrives (an event lost, the fight ending) must not leave it running.
+    this.gravityPullTimer = window.setTimeout(() => {
+      if (this.gravityPull === pull) this.stopGravityPull(0.6);
+    }, PULL_LOOP_LIMIT_MS);
+  }
+
+  private stopGravityPull(fadeSeconds: number): void {
+    window.clearTimeout(this.gravityPullTimer);
+    this.gravityPull?.stop(fadeSeconds);
+    this.gravityPull = null;
+  }
+
+  /** One binary glyph landing. Callers pass marks nearest first; past 6 in a tenth of a second the rest are dropped. */
+  glyphImpact(at: GameSoundOptions): void {
+    const now = this.context?.currentTime;
+    if (now === undefined) return;
+    const times = this.glyphTimes;
+    while (times.length > 0 && now - times[0] > GLYPH_WINDOW) times.shift();
+    if (times.length >= GLYPH_BURST) return;
+    times.push(now);
+    this.playGame('boss-glyph-impact', at);
+  }
+
+  /**
+   * Stack Overflow, called at its tell: the take-off when the crouch ends, and the falling scream DIVE_FALL_LEAD
+   * seconds before the impact at windupSeconds. The scream is in the sky over everyone, so it is not panned.
+   */
+  bossDive(at: GameSoundOptions, windupSeconds: number, crouchSeconds: number): void {
+    const windup = Number.isFinite(windupSeconds) ? Math.max(0, windupSeconds) : 0;
+    const crouch = Number.isFinite(crouchSeconds) ? Math.max(0, Math.min(windup, crouchSeconds)) : 0;
+    this.playGame('boss-dive-launch', { ...at, delay: crouch });
+    const near = this.place(at.x, at.z);
+    if (near > 0) this.playGame('boss-dive-fall', { volume: (at.volume ?? 1) * Math.max(0.5, near), delay: Math.max(0, windup - DIVE_FALL_LEAD) });
+  }
+
+  /** A fork orb splitting in two. */
+  forkSplit(at: GameSoundOptions): void {
+    this.playGame('boss-fork-split', at);
+  }
+
+  /* Heavy attacks. h is a HeavyId (shared/combat.ts); an unknown one plays nothing. */
+
+  /** A heavy's windup, from its press. */
+  heavyWindup(h: number, at: GameSoundOptions = {}): void {
+    const sounds = HEAVY_SOUNDS[h];
+    if (sounds) this.playGame(sounds.windup, at);
+  }
+
+  /** The hum while a heavy is held charging at its hold point. Stop it (about 0.08 s) when it releases. */
+  startHeavyCharge(at: LoopOptions = {}): LoopHandle {
+    return this.startLoop('heavy-charge-loop', at);
+  }
+
+  /** The moment a heavy reaches its full charge. */
+  heavyCharged(at: GameSoundOptions = {}): void {
+    this.playGame('heavy-charged', at);
+  }
+
+  /** A heavy's release, at its hit moment. charge is the share of a full charge, 0 to 1: louder and lower when full. */
+  heavyRelease(h: number, at: GameSoundOptions = {}, charge = 0): void {
+    const sounds = HEAVY_SOUNDS[h];
+    if (!sounds) return;
+    const share = Math.max(0, Math.min(1, Number.isFinite(charge) ? charge : 0));
+    this.playGame(sounds.release, { ...at, volume: (at.volume ?? 1) * (0.8 + 0.2 * share), pitch: (at.pitch ?? 1) * (1 - 0.08 * share), duck: share >= 0.999 ? 0.5 : at.duck });
+  }
+
+  /** A heavy's blow landing on a creature. full is a fully charged one. */
+  heavyImpact(h: number, at: GameSoundOptions = {}, full = false): void {
+    const sounds = HEAVY_SOUNDS[h];
+    if (!sounds) return;
+    this.playGame(sounds.impact, { ...at, volume: (at.volume ?? 1) * (full ? 1 : 0.85), duck: full ? 0.7 : at.duck });
+  }
+
+  /* The boss's awakening (SPEC2.md section 6), in order. */
+
+  /** The roar and the binary dust gathering, from its 'bossTell'. */
+  bossAwakenGather(at: GameSoundOptions): void {
+    this.playGame('boss-awaken-gather', { ...at, duck: 0.6 });
+  }
+
+  /** The launch into the sky, from 'bossLaunch'. */
+  bossAwakenLaunch(at: GameSoundOptions): void {
+    this.playGame('boss-awaken-launch', { ...at, duck: 0.8 });
+  }
+
+  /** The falling whistle, timed to end on the crash seconds from now. Heard by everyone near the landing. */
+  bossAwakenFall(at: GameSoundOptions, seconds: number): void {
+    const wait = Math.max(0, (Number.isFinite(seconds) ? seconds : 0) - AWAKEN_FALL_LEAD);
+    this.playGame('boss-awaken-fall', { ...at, delay: wait });
+  }
+
+  /** The crash, from its 'bossHit'. */
+  bossAwakenCrash(at: GameSoundOptions): void {
+    this.playGame('boss-awaken-crash', { ...at, duck: 1 });
+  }
+
+  /** The awakened boss's crackling aura, which follows it (setPosition) until stopped. */
+  startBossAura(at: LoopOptions = {}): LoopHandle {
+    return this.startLoop('boss-awaken-aura', at);
+  }
+
+  /** The nova that starts phase 2. The music's own change is bossMusic.phaseTwo(). */
+  bossPhaseShift(at: GameSoundOptions): void {
+    this.playGame('boss-phase-shift', { ...at, duck: 1 });
+  }
+
+  /** The title card's hit as a fight starts for you. Not positional: it is yours. */
+  bossNameReveal(): void {
+    this.playGame('boss-name-reveal', { duck: 0.35 });
+  }
+
+  /** The bellow that opens a fight (bossRoar). */
+  bossRoarOpen(at: GameSoundOptions): void {
+    this.playGame('boss-roar', { ...at, pitch: 0.9, duck: 0.6 });
+    this.playGame('boss-stomp', { ...at, volume: 0.6, delay: 0.04 });
+    this.playGame('wind-heavy', { ...at, pitch: 0.5, volume: 0.6, delay: 0.15 });
+    this.playGame('binary-glitch', { ...at, pitch: 0.7, volume: 0.35, delay: 0.35 });
+  }
+
+  /** Hartlof The Bull coming back a minute after it fell (bossSpawn). */
+  bossRespawn(at: GameSoundOptions): void {
+    this.playGame('boss-respawn', { ...at, duck: 0.4 });
+  }
+
+  /** Someone starts walking into the fog gate's mist. Yours is louder and centred. */
+  fogEnter(at: GameSoundOptions, mine: boolean): void {
+    if (mine) this.playGame('fog-enter', { volume: at.volume ?? 1, duck: 0.3 });
+    else this.playGame('fog-enter', { ...at, volume: (at.volume ?? 1) * 0.5 });
+  }
+
+  /** The mist forming in the gate: a fight starting for you, or the boss returning. */
+  fogSeal(at: GameSoundOptions): void {
+    this.playGame('fog-seal', { ...at, duck: 0.4 });
+  }
+
+  /** The mist dissolving after the boss falls. */
+  fogClear(at: GameSoundOptions): void {
+    this.playGame('fog-clear', at);
+  }
+
+  /** The mist's hum at the gate, until stopped. The fog gate view starts and stops it by distance. */
+  startFogHum(at: GameSoundOptions): LoopHandle {
+    return this.startLoop('fog-hum', { x: at.x, z: at.z, volume: at.volume });
   }
 
   /** One hoof coming down: low and dull, felt more than heard. */
@@ -738,7 +1153,7 @@ class SoundEngine {
     const echo = context.createConvolver();
     echo.buffer = impulse;
     // Past the compressor, so that a tail isn't squeezed by whatever is hitting at the time.
-    echo.connect(this.masterGain ?? context.destination);
+    echo.connect(this.sfxBus ?? this.masterGain ?? context.destination);
     this.echoes.set(place, echo);
     return echo;
   }
@@ -771,7 +1186,7 @@ class SoundEngine {
       const gain = this.context.createGain();
       gain.gain.value = SFX_VOLUME[name];
       source.buffer = buffer;
-      source.connect(gain).connect(this.masterGain ?? this.context.destination);
+      source.connect(gain).connect(this.sfxBus ?? this.masterGain ?? this.context.destination);
       source.start();
     });
   }
@@ -795,8 +1210,14 @@ class SoundEngine {
       this.masterGain = this.context.createGain();
       this.masterGain.gain.value = this.userVolume;
       this.masterGain.connect(this.context.destination);
+      this.musicBus = this.context.createGain();
+      this.musicBus.gain.value = this.musicLevel;
+      this.musicBus.connect(this.masterGain);
+      this.sfxBus = this.context.createGain();
+      this.sfxBus.gain.value = this.sfxLevel;
+      this.sfxBus.connect(this.masterGain);
       this.backdropDuck = this.context.createGain();
-      this.backdropDuck.connect(this.masterGain);
+      this.backdropDuck.connect(this.musicBus);
       this.backdropFilter = this.context.createBiquadFilter();
       this.backdropFilter.type = 'lowpass';
       this.backdropFilter.frequency.value = 20000;
@@ -810,7 +1231,7 @@ class SoundEngine {
       this.gameCompressor.ratio.value = 6;
       this.gameCompressor.attack.value = 0.002;
       this.gameCompressor.release.value = 0.12;
-      this.gameCompressor.connect(this.masterGain);
+      this.gameCompressor.connect(this.sfxBus);
       // Decoding every effect up front means the first hover or click has no delay.
       (Object.keys(SFX_VOLUME) as SfxName[]).forEach((name) => {
         void this.loadBuffer(`/audio/sfx/${name}.mp3`);
@@ -932,7 +1353,8 @@ function readVolume(): number {
 }
 
 function gameUrl(name: GameSfxName, take: number): string {
-  return `/audio/sfx/game/${name}${GAME_SFX[name].takes > 1 ? `-${take}` : ''}.mp3`;
+  const entry: GameSfxEntry = GAME_SFX[name];
+  return `/audio/sfx/game/${name}${entry.takes > 1 ? `-${take}` : ''}.${entry.ext ?? 'mp3'}`;
 }
 
 function clamp01(value: number): number {
@@ -977,7 +1399,7 @@ interface FightNodes {
 }
 
 /**
- * The boss fight's music. Three stems of the same loop play sample-locked, started at one context time, and
+ * The boss fight's music. Four layers of the same loop (low, main, high, p2) play sample-locked, started at one context time, and
  * the fight is mixed by fading them. Every change is an AudioParam ramp on the context clock, and every call is
  * safe in any order or twice.
  */
@@ -999,6 +1421,13 @@ class BossMusic {
   private stunned = false;
   private critical = false;
   private criticalAt = -Infinity;
+  /** Set once phaseTwo has played its sting in this fight. */
+  private phaseTwoDone = false;
+  /** The phase-two layer: on from phaseTwo() for the rest of the fight, entering on a bar line. */
+  private p2On = false;
+  private p2From: number | null = null;
+  /** The loop numbers and files in use: boss-music.json once it has loaded, the built-in ones until then. */
+  private meta: BossTrack = bossTrack;
 
   constructor(private readonly host: BossMusicHost) {}
 
@@ -1012,6 +1441,9 @@ class BossMusic {
     this.stunned = false;
     this.critical = false;
     this.failed = false;
+    this.phaseTwoDone = false;
+    this.p2On = false;
+    this.p2From = null;
     this.host.preload();
     this.host.holdPlaylist(true, 0);
     this.ensure();
@@ -1028,7 +1460,49 @@ class BossMusic {
     if (!this.nodes) return;
     const gain = this.nodes.layers[HIGH].gain;
     gain.setValueAtTime(0, this.highFrom);
-    gain.linearRampToValueAtTime(BOSS_LEVEL[HIGH], this.highFrom + 2 * BOSS_TRACK.bar);
+    gain.linearRampToValueAtTime(BOSS_LEVEL[HIGH], this.highFrom + 2 * this.meta.bar);
+  }
+
+  /**
+   * Phase 2 began: the high layer comes in (from the next bar if it wasn't on) and stays, the harder phase-two layer
+   * fades in from the next bar over two bars and stays, and the intro's big hit plays once as a sting. Safe to call
+   * twice; does nothing without a fight running.
+   */
+  phaseTwo(): void {
+    if (!this.fighting || this.phaseTwoDone) return;
+    this.phaseTwoDone = true;
+    this.setIntensity(1);
+    this.p2On = true;
+    const clock = this.host.context();
+    // Before the clock is known, build() brings it in on the first bar it can.
+    if (clock && this.anchor !== null) {
+      this.p2From = this.nextBar(Math.max(clock.currentTime + 0.05, this.anchor));
+      if (this.nodes) {
+        const gain = this.nodes.layers[P2].gain;
+        hold(gain, clock.currentTime);
+        gain.setValueAtTime(0, this.p2From);
+        gain.linearRampToValueAtTime(BOSS_LEVEL[P2], this.p2From + 2 * this.meta.bar);
+      }
+    }
+    const nodes = this.nodes;
+    const buffer = this.buffers?.[INTRO];
+    if (!nodes || !buffer) return;
+    const context = nodes.out.context;
+    const now = context.currentTime;
+    // Just the hit, from a breath before it, faded out over two seconds.
+    const offset = Math.max(0, this.meta.introHitAt - 0.06);
+    if (offset >= buffer.duration) return;
+    const source = context.createBufferSource();
+    source.buffer = buffer;
+    const gain = context.createGain();
+    const level = BOSS_LEVEL[INTRO];
+    gain.gain.setValueAtTime(level, now + 0.02);
+    gain.gain.setValueAtTime(level, now + 0.9);
+    gain.gain.linearRampToValueAtTime(0, now + 2.6);
+    source.connect(gain).connect(nodes.out);
+    this.track(nodes, source, gain);
+    source.start(now + 0.02, offset);
+    safeStop(source, now + 2.7);
   }
 
   /** The boss's stance broke: the music drops away and muffles under the stinger, and holds there. */
@@ -1056,7 +1530,7 @@ class BossMusic {
     if (now - this.criticalAt < 1) return;
     this.criticalAt = now;
     const back = now + 0.15;
-    const full = back + BOSS_TRACK.bar;
+    const full = back + this.meta.bar;
     const duck = nodes.duck.gain;
     hold(duck, now);
     duck.linearRampToValueAtTime(0, now + 0.02);
@@ -1127,7 +1601,7 @@ class BossMusic {
     [...this.fading].forEach((nodes) => this.fadeOut(nodes, now, 0.05));
     this.buffers = null;
     this.loading = false;
-    BOSS_URLS.forEach((url) => this.host.forget(url));
+    this.meta.urls.forEach((url) => this.host.forget(url));
     this.host.holdPlaylist(false, now);
   }
 
@@ -1161,16 +1635,21 @@ class BossMusic {
       if (this.loading || this.failed) return;
       this.loading = true;
       const generation = this.generation;
-      void Promise.all(BOSS_URLS.map((url) => this.host.load(url))).then((buffers) => {
-        if (generation !== this.generation) return;
-        this.loading = false;
-        if (!buffers[LOW] || !buffers[MAIN] || !buffers[HIGH]) {
-          this.failed = true;
-          return;
-        }
-        this.buffers = buffers;
-        this.ensure();
-      });
+      void loadBossTrack()
+        .then((track) => {
+          if (generation === this.generation) this.meta = track;
+          return Promise.all(track.urls.map((url) => this.host.load(url)));
+        })
+        .then((buffers) => {
+          if (generation !== this.generation) return;
+          this.loading = false;
+          if (REQUIRED_LAYERS.some((layer) => !buffers[layer])) {
+            this.failed = true;
+            return;
+          }
+          this.buffers = buffers;
+          this.ensure();
+        });
       return;
     }
     this.build(context, output, this.buffers);
@@ -1181,10 +1660,11 @@ class BossMusic {
     const fresh = this.anchor === null;
     if (fresh) {
       this.introAt = now + 0.05;
-      this.anchor = this.introAt + BOSS_TRACK.introHitAt - BOSS_TRACK.firstBeat;
+      this.anchor = this.introAt + this.meta.introHitAt - this.meta.firstBeat;
     }
     const anchor = this.anchor as number;
-    const bar = BOSS_TRACK.bar;
+    const bar = this.meta.bar;
+    const loopSeconds = this.meta.loopEnd - this.meta.loopStart;
 
     const out = context.createGain();
     const fade = context.createGain();
@@ -1200,21 +1680,24 @@ class BossMusic {
     // Rejoining mid-fight starts each layer at the point the fight's clock has reached.
     const startAt = Math.max(now + 0.05, anchor);
     const into = startAt - anchor;
-    const offset = BOSS_TRACK.loopStart + (((into % BOSS_LOOP_SECONDS) + BOSS_LOOP_SECONDS) % BOSS_LOOP_SECONDS);
+    const offset = this.meta.loopStart + (((into % loopSeconds) + loopSeconds) % loopSeconds);
     if (this.highOn && this.highFrom === null) this.highFrom = this.nextBar(startAt);
+    if (this.p2On && this.p2From === null) this.p2From = this.nextBar(startAt);
 
-    for (let layer = LOW; layer <= HIGH; layer += 1) {
+    for (let layer = LOW; layer <= P2; layer += 1) {
       const gain = context.createGain();
       gain.connect(filter);
       nodes.layers.push(gain);
       const level = BOSS_LEVEL[layer];
       const param = gain.gain;
       param.setValueAtTime(0, now);
-      if (layer === HIGH) {
-        // High always runs, at 0 when out, so fading it in never has to find its place in the loop.
-        if (this.highOn && this.highFrom !== null) {
-          param.setValueAtTime(0, Math.max(now, this.highFrom));
-          param.linearRampToValueAtTime(level, Math.max(startAt + 0.03, this.highFrom + 2 * bar));
+      if (layer === HIGH || layer === P2) {
+        // High and p2 always run, at 0 when out, so fading one in never has to find its place in the loop.
+        const on = layer === HIGH ? this.highOn : this.p2On;
+        const from = layer === HIGH ? this.highFrom : this.p2From;
+        if (on && from !== null) {
+          param.setValueAtTime(0, Math.max(now, from));
+          param.linearRampToValueAtTime(level, Math.max(startAt + 0.03, from + 2 * bar));
         }
       } else if (layer === MAIN && fresh) {
         param.setValueAtTime(0, anchor);
@@ -1223,11 +1706,14 @@ class BossMusic {
         param.setValueAtTime(0, startAt);
         param.linearRampToValueAtTime(level, startAt + 0.03);
       }
+      const buffer = buffers[layer];
+      // Only p2 may be missing (an older or partial set of files): the fight then plays without it.
+      if (!buffer) continue;
       const source = context.createBufferSource();
-      source.buffer = buffers[layer];
+      source.buffer = buffer;
       source.loop = true;
-      source.loopStart = BOSS_TRACK.loopStart;
-      source.loopEnd = BOSS_TRACK.loopEnd;
+      source.loopStart = this.meta.loopStart;
+      source.loopEnd = this.meta.loopEnd;
       source.connect(gain);
       this.track(nodes, source, null);
       source.start(startAt, offset);
@@ -1246,9 +1732,9 @@ class BossMusic {
   /** The first downbeat at or after a context time. */
   private nextBar(time: number): number {
     if (this.anchor === null) return time;
-    const downbeat = this.anchor + BOSS_TRACK.firstBeat;
+    const downbeat = this.anchor + this.meta.firstBeat;
     if (time <= downbeat) return downbeat;
-    return downbeat + Math.ceil((time - downbeat) / BOSS_TRACK.bar - 1e-6) * BOSS_TRACK.bar;
+    return downbeat + Math.ceil((time - downbeat) / this.meta.bar - 1e-6) * this.meta.bar;
   }
 
   private shot(nodes: FightNodes, index: number, when: number, offset: number, into: AudioNode): void {

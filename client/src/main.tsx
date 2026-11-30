@@ -10,6 +10,8 @@ import './styles/pages.css';
 import './styles/vhs.css';
 import './styles/pad.css';
 import './game/fx/vhsSetting';
+// Applies the saved volumes and VHS choice before anything can make a sound (SPEC2.md section 9).
+import './settings';
 
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';

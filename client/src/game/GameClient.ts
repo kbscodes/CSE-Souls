@@ -1,18 +1,25 @@
 import * as THREE from 'three';
-import { BOSS_STANCE, bossMoveName, inCritWindow } from '../../../shared/boss';
+import { ARENA_FIGHT, ARENA_FOG, gateAcross, gateAlong } from '../../../shared/arena';
+import { BOSS_EPITHET, BOSS_MOVES, BOSS_STANCE, BossShotForm, VICTORY_DETAIL, VICTORY_TITLE, bossMoveName, inCritWindow, type BossMoveName } from '../../../shared/boss';
 import { findClass, STAT_INFO, type StatKey } from '../../../shared/classes';
-import { CRITICAL_IMPACT_AT, CRITICAL_SECONDS, INTERACT_RANGE, WEAPON_STYLES, weaponFor, type WeaponStats, type WeaponStyle } from '../../../shared/combat';
+import { CRITICAL_IMPACT_AT, CRITICAL_SECONDS, INTERACT_RANGE, WEAPON_STYLES, chargeShare, heavyById, heavyHasImpactFrames, weaponFor, type WeaponStats, type WeaponStyle } from '../../../shared/combat';
 import { CREATURES } from '../../../shared/creatures';
-import { findGrace, GRACE_REST_RANGE } from '../../../shared/graces';
+import { findGrace, GRACE_REST_RANGE, TRAVEL_BLOCK_TEXT, travelBlock, type TravelBlock } from '../../../shared/graces';
+import { BOSS_GRACE_ID, FOG_GATE } from '../../../shared/layout';
 import { MAP } from '../../../shared/mapData';
 import type { MapGrace } from '../../../shared/mapTypes';
 import type { BossSnapshot, CreatureSnapshot, GameEvent, PlayerInfo, RefusalReason } from '../../../shared/protocol';
-import { DRINK_HEAL_TIME, JUMP_SECONDS, animationFor, jumpHeight, type AnimationId } from '../../../shared/sim';
+import { DRINK_HEAL_TIME, HEAVY_CHARGING, HEAVY_NONE, JUMP_SECONDS, animationFor, deriveStats, isWindingUp, jumpHeight, type AnimationId, type Derived } from '../../../shared/sim';
+import { getSettings, outputScaleFor, SHAKE_SCALE, subscribeSettings, updateSettings, type Settings } from '../settings';
 import { bossMusic, sound, type FootSurface, type GameSfxName, type ImpactKind, type LoopHandle } from '../sound';
 import { ARMORY } from './armory';
 import { createCharacter, releaseSharedAssets, type CharacterModel } from './characters';
 import { CreatureField } from './creatures';
+import { FogGateView, fogPrompt } from './fogGate';
+import { AWAKEN_IMPACT_FRAMES } from './fx/bossAwaken';
 import { CameraFx } from './fx/camera';
+import type { HeavyView } from './fx/heavy';
+import { heavyImpactFrames } from './fx/heavyImpact';
 import { CriticalFx, criticalFamily, type CriticalFamily } from './fx/critical';
 import { GameFx } from './fx/effects';
 import { FootTrail, landHit, takeHit, type FeelParts, type MoveKind } from './fx/feel';
@@ -20,7 +27,8 @@ import { GamepadInput, type MenuNav, type PadAction } from './gamepad';
 import { GraceField } from './graces';
 import { LockOn } from './lockOn';
 import { meteorBlast } from './fx/feel';
-import { ImpactSequencer } from './impactFrames';
+import { ImpactSequencer, setImpactFramesEnabled } from './impactFrames';
+import { LockCamera } from './lockCamera';
 import { GameConnection, type ConnectionStatus, type FrameInput, type NetPlayer } from './net';
 import { PsxRenderer } from './psxRenderer';
 import { createWorld } from './world';
@@ -32,15 +40,6 @@ const DEFAULT_PITCH = 0.32;
 /** Radians per second for a right stick pushed all the way. */
 const STICK_YAW_SPEED = 3.2;
 const STICK_PITCH_SPEED = 2;
-/** How quickly the camera follows a lock-on target, and how it tilts to keep you both in frame. */
-const LOCK_TURN_RATE = 7;
-const LOCK_PITCH = 0.26;
-const LOCK_MAX_PITCH = 0.7;
-const LOCK_PITCH_FOLLOW = 0.6;
-const LOCK_MIN_DISTANCE = 0.6;
-const LOOK_RAISE_RATE = 5;
-const LOOK_RAISE_MAX = 1;
-const LOOK_RAISE_SHARE = 0.35;
 const RECENTER_RATE = 8;
 const RECENTER_DONE = 0.01;
 /** The height the camera circles around, above your feet. */
@@ -52,6 +51,12 @@ const TURN_SPEED = 13;
 const DODGE_BUFFER_SECONDS = 0.35;
 /** How long an attack pressed by a stunned boss's head waits to become a critical while you finish a swing. */
 const CRIT_BUFFER_SECONDS = 0.7;
+/** How long a heavy pressed while busy waits to come out. */
+const HEAVY_BUFFER_SECONDS = 0.3;
+/** How often the FPS counter is worked out. */
+const FPS_SAMPLE_MS = 500;
+/** A fight starting this soon after the mist sealed with its own sound doesn't play the seal again. */
+const SEAL_SOUND_GAP_MS = 2500;
 const NAMEPLATE_HEIGHT = 1.98;
 const NAMEPLATE_MAX_DISTANCE = 45;
 const HUD_INTERVAL_MS = 100;
@@ -67,14 +72,6 @@ const CAMERA_EASE_OUT = 3.5;
  * past one for a moment is fine; being pulled in against your back by every stone in the boss's ring is not.
  */
 const CAMERA_THIN_RADIUS = 1.6;
-
-/** Locked on to something huge, the camera rises and backs off until the whole animal fits in the picture. */
-const BIG_LOCK_REACH = 1.5;
-const BIG_LOCK_DISTANCE = 8.5;
-const BIG_LOCK_PITCH = 0.3;
-const BIG_LOCK_PIVOT_RAISE = 0.7;
-const BIG_LOCK_LOOK_RAISE = 1.4;
-const BIG_LOCK_RATE = 3;
 
 /** Your own critical's camera eases in this fast, and back out to the normal view this slowly. */
 const CRIT_CAMERA_IN_SECONDS = 0.3;
@@ -194,12 +191,27 @@ const DUST_SETTLE_MS = 2500;
 const BODY_BURN_AT = 2.4;
 const BODY_BURN_SECONDS = 1.7;
 const ZONE_SURFACES: Record<string, FootSurface> = {
-  "Pilgrim's Rest": 'grass',
-  'Pale Meadow': 'grass',
-  'Cursed Forest': 'forest',
-  'Sunken Graveyard': 'forest',
-  'Fallen Citadel': 'stone',
-  'Throne of Ash': 'stone',
+  "Wanderer's Hearth": 'grass',
+  'Whispering Woods': 'forest',
+  Mistgate: 'stone',
+  "Hartlof's Arena": 'stone',
+};
+/** The boss's name, for its title card. */
+const BOSS_NAME = CREATURES.find((kind) => kind.behavior === 'boss')?.name ?? 'The boss';
+/** Inside the arena while the mist stands, the camera stays this far in from the mist's middle. */
+const MIST_CAMERA_INSET = 0.8;
+/** How hard each boss move's landing shakes the view, at the spot it lands. */
+const BOSS_SHAKE: Record<BossMoveName, number> = {
+  swipe: 0.25,
+  charge: 0.3,
+  leap: 1,
+  fireballs: 0,
+  stomp: 0.75,
+  gravityWell: 0.5,
+  binaryRain: 0.3,
+  ascend: 1.4,
+  meteorDive: 1.2,
+  forkBomb: 0.2,
 };
 const ROAD_STEP_WIDTH = 3;
 const FLASH_DECAY = 10;
@@ -236,6 +248,10 @@ const REFUSAL_TEXT: Record<RefusalReason, string> = {
   stat_maxed: 'That stat is already at its highest.',
   not_discovered: 'You have not found that Binary Grace yet.',
   try_again: 'That did not go through. Please try again.',
+  fog_sealed: 'The mist will not let you leave.',
+  in_fight: TRAVEL_BLOCK_TEXT.in_fight,
+  busy: TRAVEL_BLOCK_TEXT.busy,
+  too_soon: 'Wait a moment and try again.',
 };
 
 /** What the world map needs to know, read fresh for every picture it draws. */
@@ -267,6 +283,15 @@ export interface HudState {
   graces: number[];
   /** The boss you're fighting, while the server says you're near it, and for a moment after. */
   boss: BossHud | null;
+  /** Seconds until a fallen boss comes back, while you're near its arena. Null or left out otherwise. */
+  bossReturn?: number | null;
+  /**
+   * Why travelling from the map is impossible right now (shared/graces.ts travelBlock on your predicted state),
+   * or null when it is possible. The map shows TRAVEL_BLOCK_TEXT for it. Left out by an older GameClient.
+   */
+  travelBlock?: TravelBlock | null;
+  /** Frames drawn per second, averaged over about half a second. Only shown with the Show FPS setting on. */
+  fps?: number;
 }
 
 export interface BossHud {
@@ -284,6 +309,17 @@ export interface BossHud {
   breaks: number;
   /** Stunned, and you stand where an attack becomes a critical hit. */
   critReady: boolean;
+  /** Players in the fight now, by the server's count. Left out by an older server. */
+  fighters?: number;
+  /** 1, or 2 after its change at half health. */
+  phase?: number;
+}
+
+/** A big centred title, like a boss's name when its fight begins, or the line when it falls. */
+export interface TitleCard {
+  kind: 'boss' | 'victory';
+  title: string;
+  subtitle: string;
 }
 
 interface BossBarState {
@@ -299,6 +335,10 @@ interface BossBarState {
   seenAt: number;
   /** When it fell, or 0. */
   deadAt: number;
+  /** Players in the fight, by the server's count. */
+  fighters: number;
+  /** 1, or 2 after its change at half health. */
+  phase: number;
 }
 
 /** A critical hit someone is doing, as this browser draws it. */
@@ -337,6 +377,12 @@ export interface GameCallbacks {
   onRest: (grace: number) => void;
   /** The map button, wherever you are. */
   onMapKey: () => void;
+  /** A boss's title card: its name when you enter its fight, or the victory line when it falls. */
+  onTitle?: (card: TitleCard) => void;
+  /** The server said no: reason and the plain words for it (also shown by onNotice). The map uses it for travel. */
+  onRefused?: (reason: RefusalReason, text: string) => void;
+  /** The server put you somewhere new (a travel, or coming back after a death). Runs after any onRest from the same update. */
+  onArrived?: () => void;
 }
 
 interface Avatar {
@@ -348,6 +394,11 @@ interface Avatar {
   /** Raised stats can load a new model, and only the newest one may end up on screen. */
   modelLoad: number;
   weapon: WeaponStats;
+  /** This player's own numbers (Speed changes a heavy's timings), for its heavy's animation and effects. */
+  derived: Derived;
+  /** Where the weapon's ends are this frame, for the heavy effects. */
+  heavyTip: THREE.Vector3;
+  heavyBase: THREE.Vector3;
   isBow: boolean;
   trail: FootTrail;
   x: number;
@@ -508,6 +559,19 @@ export class GameClient {
   private musicOn = false;
   /** The critical and impact-frame shaders were compiled ahead of the first stance break. */
   private critWarmed = false;
+  /** The golden mist across the arena's gate. */
+  private readonly fogGate: FogGateView;
+  /** Your ARENA_FOG and ARENA_FIGHT bits as last seen, or -1 before the first snapshot. */
+  private lastArenaBits = -1;
+  /** The boss fell in your fight, so the fight ending is a win and not a retreat. */
+  private fightVictory = false;
+  /** The boss phase the music last heard about. */
+  private bossPhaseSeen = 1;
+  /** Seconds until a fallen boss returns, while you're near its arena, or null. */
+  private bossReturn: number | null = null;
+  /** Where the last gravity well opened, which pulled players are dragged toward. */
+  private wellX = 0;
+  private wellZ = 0;
   /** The boss lying stunned, or 0, with its dazed drone. */
   private stunnedBoss = 0;
   private stunLoop: LoopHandle | null = null;
@@ -528,14 +592,21 @@ export class GameClient {
   private readonly critSpot = { x: 0, y: 0, z: 0 };
   private readonly impactFocus = { x: 0.5, y: 0.5 };
   private readonly critNumbers = new Map<number, HTMLElement>();
-  /** 0 to 1: how far the camera has backed off for a huge lock-on target. */
-  private bigLock = 0;
+  /** The lock-on camera: only turns the yaw (and looks up a little at a tall target). Distance and pivot stay yours. */
+  private readonly lockCamera = new LockCamera();
+  /** The yaw as LockCamera sees it (the field itself stays private). */
+  private readonly yawView: { yaw: number } = (() => {
+    const self = this;
+    return {
+      get yaw(): number { return self.yaw; },
+      set yaw(value: number) { self.yaw = value; },
+    };
+  })();
   private readonly pivotGoal = new THREE.Vector3();
   /** The lock-on the server was last told about, so that it's only told when it changes. */
   private sentAim = 0;
   private readonly pad: GamepadInput;
   private readonly lookPoint = new THREE.Vector3();
-  private lookRaise = 0;
   private recentering = false;
   /** Playing with a controller, which needs no pointer lock. */
   private padPlaying = false;
@@ -553,6 +624,29 @@ export class GameClient {
   /** The same for an attack pressed by a stunned boss's head while still busy: it becomes the critical. */
   private critBuffer = 0;
   private attackQueued = false;
+  /** The heavy button: pressed (one step), its buffer, and held (right mouse, F, or R2/RT). */
+  private heavyQueued = false;
+  private heavyBuffer = 0;
+  private rightHeld = false;
+  /** Your attackCount at your last heavy's first impact frame, so each heavy gets at most one. */
+  private heavyImpactCount = -1;
+  /** When the mist last played its seal sound (performance.now ms). */
+  private sealHeardAt = -Infinity;
+  /** Settings the frame loop reads (applied live from settings.ts). */
+  private mouseSensitivity = 1;
+  private padSensitivity = 1;
+  private invertY = false;
+  private vibration = true;
+  private showFps = false;
+  private fpsFrames = 0;
+  private fpsSince = 0;
+  private fps = 0;
+  private readonly unsubscribeSettings: () => void;
+  /** Reused every frame for each avatar's heavy effects. */
+  private readonly heavyView: HeavyView = {
+    heavyId: -1, attackTime: 0, heavy: HEAVY_NONE, charge: 0, derived: deriveStats({ strength: 10, dexterity: 10, arcane: 10, speed: 10, stamina: 10, health: 10 }),
+    x: 0, z: 0, yaw: 0, tip: null, base: null, mine: false,
+  };
   private potionQueued = false;
   private jumpQueued = false;
   private interactQueued = false;
@@ -577,6 +671,7 @@ export class GameClient {
     this.graces = new GraceField(this.world.scene, this.world.graces);
     this.lockOn = new LockOn(this.world.scene, this.camera, this.creatures);
     this.critFx = new CriticalFx({ scene: this.world.scene, camera: this.camera, fx: this.fx, cameraFx: this.cameraFx, psx: this.psx });
+    this.fogGate = new FogGateView(this.world.scene, this.camera);
     this.pad = new GamepadInput({
       onAction: (action) => this.onPadAction(action),
       onMenu: callbacks.onMenu,
@@ -596,6 +691,9 @@ export class GameClient {
       onLeave: (id) => this.removeAvatar(id),
       onCreatures: (list: CreatureSnapshot[]) => this.creatures.applySnapshot(list),
       onBoss: (boss) => this.onBoss(boss),
+      onBossTimer: (seconds) => {
+        this.bossReturn = seconds !== undefined && seconds > 0 ? seconds : null;
+      },
       onGameEvents: (events) => this.onGameEvents(events),
       onSelf: (dust) => this.onSelf(dust),
       onChest: (id, dust, potion) => this.onChest(id, dust, potion),
@@ -618,6 +716,11 @@ export class GameClient {
     document.addEventListener('pointerlockchange', this.onPointerLockChange);
     canvas.addEventListener('mousedown', this.onMouseDown);
     canvas.addEventListener('wheel', this.onWheel, { passive: true });
+    canvas.addEventListener('contextmenu', this.onContextMenu);
+    document.addEventListener('mouseup', this.onMouseUp);
+
+    this.applySettings(getSettings());
+    this.unsubscribeSettings = subscribeSettings((settings) => this.applySettings(settings));
 
     this.frameId = requestAnimationFrame(this.frame);
   }
@@ -646,6 +749,7 @@ export class GameClient {
     if (!this.padPlaying) return;
     this.padPlaying = false;
     this.keys.clear();
+    this.rightHeld = false;
     this.callbacks.onPointerLock(false);
   }
 
@@ -655,6 +759,7 @@ export class GameClient {
     this.overlayOpen = true;
     this.resumeWithPad = this.padPlaying;
     this.keys.clear();
+    this.rightHeld = false;
     this.pause();
   }
 
@@ -690,19 +795,36 @@ export class GameClient {
   }
 
   get vhsOn(): boolean {
-    return this.psx.vhs.enabled;
+    return getSettings().vhs;
   }
 
   setVhs(on: boolean): void {
-    this.psx.vhs.enabled = on;
+    updateSettings({ vhs: on });
   }
 
   get reduceShake(): boolean {
-    return this.cameraFx.reduceShake;
+    return getSettings().screenShake !== 'on';
   }
 
   setReduceShake(on: boolean): void {
-    this.cameraFx.setReduceShake(on);
+    updateSettings({ screenShake: on ? 'low' : 'on' });
+  }
+
+  /** The Settings screen's choices, applied live. Sound levels and the VHS look are applied by settings.ts itself. */
+  private applySettings(settings: Readonly<Settings>): void {
+    this.psx.setRenderScale(settings.renderScale);
+    this.psx.setOutputScale(outputScaleFor(settings.quality));
+    if (this.camera.fov !== settings.fov) {
+      this.camera.fov = settings.fov;
+      this.camera.updateProjectionMatrix();
+    }
+    this.cameraFx.setShakeScale(SHAKE_SCALE[settings.screenShake]);
+    setImpactFramesEnabled(settings.impactFrames);
+    this.mouseSensitivity = settings.mouseSensitivity;
+    this.padSensitivity = settings.padSensitivity;
+    this.invertY = settings.invertY;
+    this.vibration = settings.vibration;
+    this.showFps = settings.showFps;
   }
 
   private resize(): void {
@@ -748,6 +870,8 @@ export class GameClient {
       this.interactQueued = true;
     } else if (event.code === 'KeyQ') {
       this.pressLock();
+    } else if (event.code === 'KeyF') {
+      this.heavyQueued = true;
     }
   };
 
@@ -757,6 +881,7 @@ export class GameClient {
 
   private readonly onBlur = () => {
     this.keys.clear();
+    this.rightHeld = false;
     // Pointer lock ends by itself when the window loses focus. This keeps a controller the same.
     if (this.padPlaying) this.pause();
   };
@@ -770,8 +895,9 @@ export class GameClient {
       return;
     }
     this.recentering = false;
-    this.yaw -= event.movementX * MOUSE_SENSITIVITY;
-    this.pitch = THREE.MathUtils.clamp(this.pitch + event.movementY * MOUSE_SENSITIVITY, MIN_PITCH, MAX_PITCH);
+    const turn = MOUSE_SENSITIVITY * this.mouseSensitivity;
+    this.yaw -= event.movementX * turn;
+    this.pitch = THREE.MathUtils.clamp(this.pitch + event.movementY * turn * (this.invertY ? -1 : 1), MIN_PITCH, MAX_PITCH);
   };
 
   private readonly onMouseDown = (event: MouseEvent) => {
@@ -784,7 +910,20 @@ export class GameClient {
       this.attackQueued = true;
     } else if (event.button === 1) {
       this.pressLock();
+    } else if (event.button === 2) {
+      this.heavyQueued = true;
+      this.rightHeld = true;
     }
+  };
+
+  /** Anywhere on the page, so letting go off the canvas still ends the charge. */
+  private readonly onMouseUp = (event: MouseEvent) => {
+    if (event.button === 2) this.rightHeld = false;
+  };
+
+  /** Right click is the heavy attack, not the browser's menu. */
+  private readonly onContextMenu = (event: MouseEvent) => {
+    event.preventDefault();
   };
 
   private pressLock(): void {
@@ -799,6 +938,7 @@ export class GameClient {
 
   private onPadAction(action: PadAction): void {
     if (action === 'attack') this.attackQueued = true;
+    else if (action === 'heavy') this.heavyQueued = true;
     else if (action === 'lock') this.pressLock();
     else if (action === 'roll') this.dodgeQueued = true;
     else if (action === 'jump') this.jumpQueued = true;
@@ -815,14 +955,22 @@ export class GameClient {
   private readonly onPointerLockChange = () => {
     // A click took over from the controller.
     if (document.pointerLockElement === this.canvas) this.padPlaying = false;
-    if (!this.playing) this.keys.clear();
+    if (!this.playing) {
+      this.keys.clear();
+      this.rightHeld = false;
+    }
     this.callbacks.onPointerLock(this.playing);
   };
 
   private onWelcome(myId: number, players: PlayerInfo[], dust: number, chests: number[], graces: number[]): void {
     // Ids restart when the server does, so an old id may now belong to someone else entirely.
     this.lockOn.release();
+    // The mist and the fight are read again from the first snapshot, with no animation.
+    this.lastArenaBits = -1;
+    this.bossReturn = null;
     this.recentering = false;
+    this.lockCamera.reset();
+    this.heavyImpactCount = -1;
     this.endStun();
     for (const id of [...this.avatars.keys()]) this.removeAvatar(id);
     for (const player of players) this.addAvatar(player);
@@ -883,6 +1031,9 @@ export class GameClient {
       plateDetail: detail,
       modelLoad: 0,
       weapon,
+      derived: deriveStats(player.stats, weapon),
+      heavyTip: new THREE.Vector3(),
+      heavyBase: new THREE.Vector3(),
       isBow: !!setup.bow,
       trail: new FootTrail(this.parts, player.id === this.connection.myId),
       x: 0,
@@ -955,6 +1106,7 @@ export class GameClient {
     if (!avatar) return;
     avatar.plate.remove();
     this.endCritical(avatar, true);
+    this.fx.heavy.end(id);
     this.fx.healEnd(id);
     if (avatar.trailOn) this.fx.endTrail(id);
     if (avatar.model) {
@@ -980,11 +1132,16 @@ export class GameClient {
     );
 
     const { state, derived } = this.connection;
-    if (state && state.criticalTime > 0) {
-      // The critical plays out on its own, and the server ignores input through it anyway.
+    if (state && (state.criticalTime > 0 || state.fogTime > 0)) {
+      // A critical or a walk through the mist plays out on its own, and the server ignores input through it anyway.
       this.faceYaw = state.yaw;
       this.dodgeQueued = this.attackQueued = this.potionQueued = this.jumpQueued = this.interactQueued = false;
-      return { mx: 0, mz: 0, yaw: state.yaw, run: false, dodge: false, attack: false, potion: false, jump: false, interact: false };
+      this.heavyQueued = false;
+      this.heavyBuffer = 0;
+      return {
+        mx: 0, mz: 0, yaw: state.yaw, run: false, dodge: false, attack: false, potion: false, jump: false, interact: false,
+        heavy: false, heavyHold: false,
+      };
     }
     // While locked, forward means toward the target and sideways circles around it.
     const aimYaw = state ? this.lockOn.aimYaw(state.x, state.z) : null;
@@ -994,26 +1151,42 @@ export class GameClient {
     const mx = forward * sin - strafe * cos;
     const mz = forward * cos + strafe * sin;
 
-    // Input buffering, as in Elden Ring: a roll pressed during a swing, a drink or a landing is held for a moment
+    // Input buffering, as in souls games: a roll pressed during a swing, a drink or a landing is held for a moment
     // and comes out on the first frame it can. It's dropped once the roll starts, or if it never can.
     if (this.dodgeQueued) this.dodgeBuffer = DODGE_BUFFER_SECONDS;
     else this.dodgeBuffer = Math.max(0, this.dodgeBuffer - frameSeconds);
     if (state && state.dodgeTime > 0 && !this.dodgeQueued) this.dodgeBuffer = 0;
     const critReady = !!state && this.critReady(state.x, state.z);
-    if (this.attackQueued && critReady) this.critBuffer = CRIT_BUFFER_SECONDS;
+    // By a stunned boss's head the heavy button is a critical too, the same as attack (the server accepts both).
+    const critPress = this.attackQueued || (this.heavyQueued && critReady);
+    if (critPress && critReady) this.critBuffer = CRIT_BUFFER_SECONDS;
     else this.critBuffer = critReady ? Math.max(0, this.critBuffer - frameSeconds) : 0;
-    const attack = this.attackQueued || this.critBuffer > 0;
+    const attack = critPress || this.critBuffer > 0;
+    // A heavy pressed while busy waits a moment, like a roll. It's dropped once a heavy is under way.
+    const heavyPressed = this.heavyQueued && !critReady;
+    if (heavyPressed) this.heavyBuffer = HEAVY_BUFFER_SECONDS;
+    else this.heavyBuffer = Math.max(0, this.heavyBuffer - frameSeconds);
+    if (state && state.heavy !== HEAVY_NONE && state.attackTime > 0 && !heavyPressed) this.heavyBuffer = 0;
+    const heavy = this.heavyBuffer > 0 && !attack;
+    const heavyHold = this.rightHeld || this.keys.has('KeyF') || this.pad.heavyHeld;
     // Until the blow lands you can still steer it with the mouse, or a moving wolf could never be hit.
-    const windingUp = !!state && !!derived && state.attackTime > derived.attackSeconds * (1 - derived.hitAt);
+    const windingUp = !!state && !!derived && isWindingUp(state, derived);
+    const heavyWindup = windingUp && !!state && state.heavy !== HEAVY_NONE;
     const run = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight') || this.pad.run;
     const runningFree = run && (mx !== 0 || mz !== 0);
     let targetYaw = this.faceYaw;
+    let turnSpeed = TURN_SPEED;
     if (aimYaw !== null && (attack || windingUp || !runningFree)) targetYaw = aimYaw;
-    // As in Elden Ring, a swing goes where the character faces, not where the camera looks. Holding a direction
+    // As in souls games, a swing goes where the character faces, not where the camera looks. Holding a direction
     // as you attack (or during the windup) turns the swing that way instead.
     else if (mx !== 0 || mz !== 0) targetYaw = Math.atan2(mx, mz);
+    else if (heavyWindup) {
+      // A heavy being wound up with no direction held turns slowly toward where the camera looks.
+      targetYaw = this.yaw;
+      turnSpeed = TURN_SPEED / 2;
+    }
     const delta = wrapAngle(targetYaw - this.faceYaw);
-    this.faceYaw = wrapAngle(this.faceYaw + delta * Math.min(1, TURN_SPEED * frameSeconds));
+    this.faceYaw = wrapAngle(this.faceYaw + delta * Math.min(1, turnSpeed * frameSeconds));
     if (attack) this.faceYaw = targetYaw;
 
     const input: FrameInput = {
@@ -1028,9 +1201,12 @@ export class GameClient {
       interact: this.interactQueued,
       // In front of a stunned boss the server may make this a critical, so no swing is guessed at here.
       holdAttack: attack && critReady,
+      heavy,
+      heavyHold,
     };
     this.dodgeQueued = false;
     this.attackQueued = false;
+    this.heavyQueued = false;
     this.potionQueued = false;
     this.jumpQueued = false;
     this.interactQueued = false;
@@ -1040,9 +1216,9 @@ export class GameClient {
   /** Turns the view: with the right stick, toward a lock-on target, or back behind you. Walls are handled after this. */
   private steerCamera(seconds: number, playerX: number, playerZ: number): void {
     const { look } = this.pad;
-    const aim = this.lockOn.aim;
-    const big = aim !== null && this.lockOn.reach > BIG_LOCK_REACH;
-    this.bigLock += ((big ? 1 : 0) - this.bigLock) * (1 - Math.exp(-seconds * BIG_LOCK_RATE));
+    // Locked on, the camera keeps its own distance, height and pitch, and only turns to keep the target in front.
+    // Called every frame (with no aim while resting or in your critical) so its small framing offsets ease out.
+    const steered = this.lockCamera.steer(seconds, this.yawView, playerX, playerZ, this.inMyCritical || this.restGrace ? null : this.lockOn.aim);
     // Your critical has the camera, and the view and lock wait where they were until it's over.
     if (this.inMyCritical) return;
     if (this.restGrace) {
@@ -1051,21 +1227,13 @@ export class GameClient {
       this.yaw = wrapAngle(this.yaw + wrapAngle(towardGrace + REST_CAMERA_SIDE - this.yaw) * blend);
       this.pitch += (REST_CAMERA_PITCH - this.pitch) * blend;
       this.recentering = false;
-    } else if (aim) {
+    } else if (steered) {
       this.recentering = false;
-      const dx = aim.x - playerX;
-      const dz = aim.z - playerZ;
-      const distance = Math.hypot(dx, dz);
-      const blend = 1 - Math.exp(-seconds * LOCK_TURN_RATE);
-      if (distance > LOCK_MIN_DISTANCE) this.yaw = wrapAngle(this.yaw + wrapAngle(Math.atan2(dx, dz) - this.yaw) * blend);
-      const follow = LOCK_PITCH + Math.atan2(CAMERA_PIVOT_HEIGHT - aim.y, Math.max(distance, LOCK_MIN_DISTANCE)) * LOCK_PITCH_FOLLOW;
-      // Looking up at a huge chest would drop the camera to your heels, so a boss is seen from above instead.
-      const tilt = follow + (BIG_LOCK_PITCH - follow) * this.bigLock;
-      this.pitch += (THREE.MathUtils.clamp(tilt, MIN_PITCH, LOCK_MAX_PITCH) - this.pitch) * blend;
     } else if (this.playing && (look.x !== 0 || look.y !== 0)) {
       this.recentering = false;
-      this.yaw -= look.x * STICK_YAW_SPEED * seconds;
-      this.pitch = THREE.MathUtils.clamp(this.pitch + look.y * STICK_PITCH_SPEED * seconds, MIN_PITCH, MAX_PITCH);
+      this.yaw -= look.x * STICK_YAW_SPEED * this.padSensitivity * seconds;
+      const pitchStep = look.y * STICK_PITCH_SPEED * this.padSensitivity * seconds * (this.invertY ? -1 : 1);
+      this.pitch = THREE.MathUtils.clamp(this.pitch + pitchStep, MIN_PITCH, MAX_PITCH);
     } else if (this.recentering) {
       const blend = 1 - Math.exp(-seconds * RECENTER_RATE);
       const yawLeft = wrapAngle(this.faceYaw - this.yaw);
@@ -1073,20 +1241,19 @@ export class GameClient {
       this.pitch += (DEFAULT_PITCH - this.pitch) * blend;
       if (Math.abs(yawLeft) < RECENTER_DONE && Math.abs(DEFAULT_PITCH - this.pitch) < RECENTER_DONE) this.recentering = false;
     }
-    const usual = aim ? THREE.MathUtils.clamp((aim.y - CAMERA_PIVOT_HEIGHT) * LOOK_RAISE_SHARE, 0, LOOK_RAISE_MAX) : 0;
-    const raise = usual + (BIG_LOCK_LOOK_RAISE - usual) * this.bigLock;
-    this.lookRaise += (raise - this.lookRaise) * (1 - Math.exp(-seconds * LOOK_RAISE_RATE));
   }
 
   /** Stops short of walls and trunks, so the view never ends up inside one. Works on the same grid as movement. */
   private placeCamera(seconds: number): void {
-    const horizontal = Math.cos(this.pitch);
+    // A lock adds at most a small look upward; the distance and pivot stay exactly the free camera's.
+    const pitch = this.pitch + this.lockCamera.pitchOffset;
+    const horizontal = Math.cos(pitch);
     const directionX = -Math.sin(this.yaw);
     const directionZ = -Math.cos(this.yaw);
-    const usual = this.restGrace ? REST_CAMERA_DISTANCE : this.distance;
-    const wanted = usual + (Math.max(usual, BIG_LOCK_DISTANCE) - usual) * this.bigLock;
+    const wanted = this.restGrace ? REST_CAMERA_DISTANCE : this.distance;
     // Measured along the ground, then turned back into a distance along the tilted view.
-    const flat = cameraClearance(this.cameraTarget.x, this.cameraTarget.z, directionX, directionZ, wanted * horizontal);
+    let flat = cameraClearance(this.cameraTarget.x, this.cameraTarget.z, directionX, directionZ, wanted * horizontal);
+    flat = Math.min(flat, this.mistClearance(this.cameraTarget.x, this.cameraTarget.z, directionX, directionZ));
     const clear = Math.max(CAMERA_CLOSEST, Math.min(wanted, flat / Math.max(0.2, horizontal)));
     // Snaps in at once, or you'd see through the wall. Eases back out, or it would jump around in a forest.
     this.cameraReach = clear < this.cameraReach
@@ -1095,13 +1262,28 @@ export class GameClient {
     const reach = this.cameraReach;
     this.camera.position.set(
       this.cameraTarget.x + directionX * horizontal * reach,
-      Math.max(0.25, this.cameraTarget.y + Math.sin(this.pitch) * reach),
+      Math.max(0.25, this.cameraTarget.y + Math.sin(pitch) * reach),
       this.cameraTarget.z + directionZ * horizontal * reach,
     );
     // A tall target raises the view a little, easing back down after it's gone, so nothing snaps.
     this.lookPoint.copy(this.cameraTarget);
-    this.lookPoint.y += this.lookRaise;
+    this.lookPoint.y += this.lockCamera.lookRaise;
     this.camera.lookAt(this.lookPoint);
+  }
+
+  /**
+   * Inside the arena while the mist stands, the camera stays on your side of it, so after walking in you see the
+   * arena and not the mist from the road. Infinity when the mist doesn't matter.
+   */
+  private mistClearance(fromX: number, fromZ: number, dirX: number, dirZ: number): number {
+    const bits = this.lastArenaBits;
+    if (bits < 0 || (bits & ARENA_FOG) === 0) return Infinity;
+    const along = gateAlong(fromX, fromZ);
+    if (along > -MIST_CAMERA_INSET || along < -12) return Infinity;
+    if (Math.abs(gateAcross(fromX, fromZ)) > FOG_GATE.halfWidth + 3) return Infinity;
+    const toward = dirX * FOG_GATE.nx + dirZ * FOG_GATE.nz;
+    if (toward <= 0.01) return Infinity;
+    return (-MIST_CAMERA_INSET - along) / toward;
   }
 
   private updateAvatar(
@@ -1116,6 +1298,9 @@ export class GameClient {
     drinkTime: number,
     jumpTime: number,
     criticalTime: number,
+    attackTime: number,
+    heavy: number,
+    charge: number,
     animSeconds: number,
     fxSeconds: number,
     realSeconds: number,
@@ -1159,11 +1344,16 @@ export class GameClient {
     if (avatar.model) {
       avatar.model.root.position.set(x, height + lift, z);
       avatar.model.root.rotation.y = yaw;
-      const restart = avatar.lastAttackCount >= 0 && attackCount !== avatar.lastAttackCount && animation === 'attack';
+      const restart = avatar.lastAttackCount >= 0 && attackCount !== avatar.lastAttackCount && (animation === 'attack' || animation === 'heavy');
       avatar.lastAttackCount = attackCount;
       avatar.model.play(animation, restart || (jumpedAgain && animation === 'jump'));
       avatar.model.setDrinkWalking(moving > 0);
-      if (restart) this.startAttack(avatar);
+      if (restart && animation === 'attack') this.startAttack(avatar);
+      if (animation === 'heavy') {
+        const { derived } = avatar;
+        const holding = heavy === HEAVY_CHARGING && attackTime <= derived.heavyHoldAt + 1e-6;
+        avatar.model.setHeavyHold(holding, derived.heavy ? chargeShare(derived.heavy, charge) : 0);
+      }
       // A critical keeps real time: its slow parts are written into it, and the server times the blow in real time.
       avatar.model.update(crit.on ? realSeconds : animSeconds);
       if (crit.on) this.driveCritical(avatar);
@@ -1171,6 +1361,7 @@ export class GameClient {
       this.driveDeath(avatar, deadTime, x, z);
       this.driveFlash(avatar, realSeconds);
     }
+    this.driveHeavy(avatar, x, z, yaw, attackTime, heavy, charge, fxSeconds);
     const moveKind = moveKindFor(animation);
     avatar.trail.update(fxSeconds, avatar.feet, moveKind);
     if (avatar.model && avatar.model.takeFootfalls() > 0 && height === 0) {
@@ -1467,6 +1658,30 @@ export class GameClient {
     }
   }
 
+  /** The heavy attack's windup, charge and (for your own, predicted) release effects, every frame for everyone. */
+  private driveHeavy(avatar: Avatar, x: number, z: number, yaw: number, attackTime: number, heavy: number, charge: number, fxSeconds: number): void {
+    const view = this.heavyView;
+    const { derived, model } = avatar;
+    view.heavyId = derived.heavy?.id ?? -1;
+    view.attackTime = attackTime;
+    view.heavy = heavy;
+    view.charge = charge;
+    view.derived = derived;
+    view.x = x;
+    view.z = z;
+    view.yaw = yaw;
+    if (model) {
+      model.weaponTip(avatar.heavyTip, avatar.heavyBase);
+      view.tip = avatar.heavyTip;
+      view.base = avatar.heavyBase;
+    } else {
+      view.tip = null;
+      view.base = null;
+    }
+    view.mine = avatar.id === this.connection.myId;
+    this.fx.heavy.drive(avatar.id, view, fxSeconds);
+  }
+
   /** A fallen player stays down for a moment, then burns away, and only comes back with the respawn. */
   private driveDeath(avatar: Avatar, deadTime: number, x: number, z: number): void {
     const { model } = avatar;
@@ -1519,9 +1734,9 @@ export class GameClient {
     });
   }
 
-  /** Reduce camera shake turns this off too, as it's for the same people. */
+  /** Controller rumble, unless the Vibration setting is off. */
   private rumble(strong: number, weak: number, milliseconds: number): void {
-    if (!this.cameraFx.reduceShake) this.pad.rumble(strong, weak, milliseconds);
+    if (this.vibration) this.pad.rumble(strong, weak, milliseconds);
   }
 
   private onGameEvents(events: GameEvent[]): void {
@@ -1540,12 +1755,14 @@ export class GameClient {
         const kind = this.creatures.kindOf(event.c);
         landHit(this.parts, { x: event.x, y: height, z: event.z }, dirYaw, event.style, { kill: event.kill === 1, mine });
         this.creatures.onHit(event.c, event.dmg, dirYaw, mine, event.kill === 1);
+        if (event.hv !== undefined) this.onHeavyHit(event, height, mine);
         if (mine) {
           if (event.kill === 1) this.rumble(0.7, 0.9, 220);
           else this.rumble(0.25, 0.45, 90);
         }
-        // A boss falling is everyone's win, so everyone near it gets the banner.
-        if (event.kill === 1 && kind && kind.health >= BANNER_MIN_HEALTH && (mine || kind.behavior === 'boss')) {
+        // A boss falling is everyone's win, so everyone near it gets its title card. Other big kills get the banner.
+        if (event.kill === 1 && kind?.behavior === 'boss') this.victoryTitle(kind.name);
+        else if (event.kill === 1 && kind && kind.health >= BANNER_MIN_HEALTH && mine) {
           this.callbacks.onBanner('SLAIN', kind.name);
         }
         if (event.kill === 1 && kind?.behavior === 'boss') this.onBossFell(event.c);
@@ -1554,35 +1771,91 @@ export class GameClient {
       case 'bossTell': {
         const move = bossMoveName(event.m);
         if (!move) break;
+        const at = { x: event.x, z: event.z };
         this.creatures.bossTell(event.c, event.m, event.x, event.z, event.yaw, event.tx, event.tz, event.t);
-        this.fx.boss.tell(event.c, move, event.x, event.z, event.yaw, event.tx, event.tz, event.t);
-        sound.bossTell(move, { x: event.x, z: event.z });
+        const follow = typeof event.v === 'number' && event.v > 0 ? this.follower(event.v) : undefined;
+        this.fx.boss.tell(event.c, move, event.x, event.z, event.yaw, event.tx, event.tz, event.t, follow);
+        sound.bossTell(move, at);
+        if (move === 'meteorDive') sound.bossDive(at, event.t, BOSS_MOVES.meteorDive.crouchSeconds);
         break;
       }
       case 'bossHit': {
         const move = bossMoveName(event.m);
         if (!move) break;
         const at = { x: event.x, z: event.z };
+        if (move === 'gravityWell') {
+          this.wellX = event.x;
+          this.wellZ = event.z;
+        }
         this.creatures.bossHit(event.c, event.m, event.x, event.z, event.yaw);
         this.fx.boss.hit(event.c, move, event.x, event.z, event.yaw, this.creatures.bossSize(event.c));
-        if (move === 'swipe') {
-          sound.bossSwipe(at);
-          this.bossShake(event.x, event.z, 0.25);
-        } else if (move === 'charge') {
-          // The gallop's rumble is a loop that runs with the charge, from creatures.ts.
-          sound.playGame('wind-heavy', { ...at, pitch: 0.5 });
-          this.bossShake(event.x, event.z, 0.3);
-        } else if (move === 'leap') {
-          sound.bossLand(at, 1);
-          this.bossShake(event.x, event.z, 1);
-        } else if (move === 'fireballs') {
-          sound.bossFireLaunch(at);
-        } else {
-          sound.bossLand(at, 0.8);
-          this.bossShake(event.x, event.z, 0.75);
+        sound.bossHitFor(move, at);
+        const shake = BOSS_SHAKE[move];
+        if (shake > 0) this.bossShake(event.x, event.z, shake);
+        if (move === 'ascend') {
+          // The crash: every fighter still standing in the arena gets the dithered impact frames.
+          const me = this.connection.state;
+          if (me && me.deadTime <= 0 && this.lastArenaBits !== -1 && (this.lastArenaBits & ARENA_FIGHT) !== 0) {
+            this.critSpot.x = event.x;
+            this.critSpot.y = 0.5;
+            this.critSpot.z = event.z;
+            if (!ImpactSequencer.screenFocus(this.critSpot, this.camera, this.impactFocus)) {
+              this.impactFocus.x = 0.5;
+              this.impactFocus.y = 0.5;
+            }
+            this.psx.impact.play(AWAKEN_IMPACT_FRAMES.frames, { focus: this.impactFocus, accent: AWAKEN_IMPACT_FRAMES.accent });
+          }
+          // fx.boss.hit has already drawn the crash and the crater and started the awakened look.
+          this.creatures.setBossPhase(event.c, 2);
+          this.enterPhaseTwo();
         }
         break;
       }
+      case 'bossLaunch': {
+        if (![event.x, event.z, event.tx, event.tz, event.t].every(Number.isFinite)) break;
+        // creatures.ts shakes the camera at the take-off itself (onBossImpact), so no bossShake here.
+        this.creatures.bossLaunch(event.c, event.x, event.z, event.tx, event.tz, event.t);
+        this.fx.boss.launch(event.c, event.x, event.z, event.tx, event.tz, event.t, event.r, event.r2);
+        sound.bossAwakenLaunch({ x: event.x, z: event.z });
+        sound.bossAwakenFall({ x: event.tx, z: event.tz }, event.t);
+        break;
+      }
+      case 'bossAim': {
+        const move = bossMoveName(event.m);
+        if (!move || !Number.isFinite(event.tx) || !Number.isFinite(event.tz)) break;
+        this.creatures.bossAim(event.c, event.tx, event.tz);
+        this.fx.boss.aimAt(event.c, move, event.tx, event.tz);
+        break;
+      }
+      case 'bossMarks': {
+        if (!Array.isArray(event.p)) break;
+        this.fx.boss.marks(event.c, event.p, event.d, event.s, event.r, (x, z) => sound.glyphImpact({ x, z }));
+        break;
+      }
+      case 'bossPulse': {
+        const move = bossMoveName(event.m);
+        if (!move) break;
+        this.fx.boss.pulse(event.c, move, event.x, event.z, event.r);
+        this.creatures.bossPulse(event.c, event.m);
+        sound.bossPulse(move, { x: event.x, z: event.z }, event.r);
+        this.bossShake(event.x, event.z, event.r > 0 ? 0.8 : 0.1);
+        break;
+      }
+      case 'bossSpawn':
+        this.creatures.bossSpawn(event.c, event.x, event.z);
+        this.fx.boss.spawn(event.c, event.x, event.z);
+        sound.bossRespawn({ x: event.x, z: event.z });
+        break;
+      case 'bossRoar':
+        // The creature plays the roar itself. This is the low open under it, and its breath.
+        this.creatures.bossRoar(event.c);
+        sound.bossRoarOpen({ x: event.x, z: event.z });
+        this.fx.boss.roar(event.x, event.z, this.creatures.yawOf(event.c) ?? 0);
+        this.bossShake(event.x, event.z, 0.4);
+        break;
+      case 'fogEnter':
+        this.fogGate.enter(event.x, event.z, event.v === myId);
+        break;
       case 'bossBreak':
         this.onBossBreak(event.c, event.x, event.z);
         break;
@@ -1599,13 +1872,18 @@ export class GameClient {
       case 'critHit':
         this.onCritHit(event.by, event.c, event.dmg, event.kill === 1);
         break;
-      case 'bossShot':
-        this.fx.boss.shot(event.id, event.x, event.z, event.yaw, event.speed, event.range, event.r);
+      case 'bossShot': {
+        const follow = typeof event.tg === 'number' && event.tg > 0 ? this.follower(event.tg) : null;
+        this.fx.boss.shot(event.id, event.x, event.z, event.yaw, event.speed, event.range, event.r, event.f ?? BossShotForm.Fire, follow, event.tr ?? 0);
         break;
-      case 'bossShotEnd':
-        this.fx.boss.shotEnd(event.id, event.x, event.z);
-        sound.bossFireImpact({ x: event.x, z: event.z });
+      }
+      case 'bossShotEnd': {
+        const split = event.fk === 1;
+        this.fx.boss.shotEnd(event.id, event.x, event.z, split);
+        if (split) sound.forkSplit({ x: event.x, z: event.z });
+        else sound.bossFireImpact({ x: event.x, z: event.z });
         break;
+      }
       case 'bossDmg': {
         const victim = this.avatars.get(event.v);
         const boss = this.creatures.chestOf(event.c);
@@ -1642,13 +1920,19 @@ export class GameClient {
         }
         break;
       }
+      case 'heavy':
+        this.fx.heavy.release(event, event.by === myId);
+        break;
       case 'shot': {
-        if (event.form === 'homing') {
+        if (event.form === 'wave' || event.form === 'pierce') {
+          this.fx.heavy.shot(event);
+        } else if (event.form === 'homing') {
           const shooter = this.avatars.get(event.by)?.model;
           // It should leave the wand, though it flies the server's path from the body.
           if (shooter) shooter.weaponTip(this.tip);
           else this.tip.set(event.x, EFFECT_HEIGHT, event.z);
-          this.fx.arcane.bolt(event.id, event.x, event.z, this.tip, event.yaw, event.speed, event.range, event.target ?? 0, event.turn ?? 0);
+          const bright = event.hv !== undefined ? (event.f === 1 ? 1.3 : 1) : 0;
+          this.fx.arcane.bolt(event.id, event.x, event.z, this.tip, event.yaw, event.speed, event.range, event.target ?? 0, event.turn ?? 0, bright);
         } else if (event.form === 'crescent') {
           this.fx.arcane.crescent(event.id, event.x, event.z, event.yaw, event.speed, event.range, event.width ?? 1);
         } else {
@@ -1672,6 +1956,7 @@ export class GameClient {
         break;
       }
       case 'shotEnd':
+        if (this.fx.heavy.shotEnd(event.id, event.x, event.z, event.hit === 1)) break;
         this.fx.endProjectile(event.id, { x: event.x, y: EFFECT_HEIGHT, z: event.z }, event.hit === 1, event.style);
         // On a hit, the hit event has its own sound. This is the bolt bursting against nothing.
         if (event.hit === 0 && WEAPON_STYLES[event.style] === 'magic') {
@@ -1711,6 +1996,34 @@ export class GameClient {
     }
   }
 
+  /**
+   * A 'hit' from a heavy: its sparks and glyphs for everyone, and for your own heavy the first time it connects,
+   * the dithered impact frames (the strongest heavies) or a short hit-stop.
+   */
+  private onHeavyHit(event: Extract<GameEvent, { k: 'hit' }>, height: number, mine: boolean): void {
+    this.fx.heavy.hit(event, height, mine);
+    if (!mine || event.hv === undefined) return;
+    const count = this.connection.state?.attackCount ?? -1;
+    if (count === this.heavyImpactCount) return;
+    this.heavyImpactCount = count;
+    const heavy = heavyById(event.hv);
+    const full = event.fc === 1;
+    const frames = heavy && heavyHasImpactFrames(heavy, full ? 1 : 0) ? heavyImpactFrames(event.hv, full) : null;
+    if (frames && !this.inMyCritical) {
+      this.critSpot.x = event.x;
+      this.critSpot.y = height;
+      this.critSpot.z = event.z;
+      if (!ImpactSequencer.screenFocus(this.critSpot, this.camera, this.impactFocus)) {
+        this.impactFocus.x = 0.5;
+        this.impactFocus.y = 0.5;
+      }
+      this.psx.impact.play(frames.frames, { focus: this.impactFocus, accent: frames.accent });
+      this.cameraFx.hitstop(0.09);
+    } else {
+      this.cameraFx.hitstop(0.07);
+    }
+  }
+
   /** A boss move that shakes the ground. Everyone near feels it, less the further away they are. */
   private bossShake(x: number, z: number, power: number): void {
     const me = this.connection.state;
@@ -1725,6 +2038,95 @@ export class GameClient {
     this.rumble(near, near * 0.7, 160 + near * 260);
   }
 
+  /** Where a player is drawn right now, for a warning or a bolt that follows them. Null once they're gone. */
+  private follower(id: number): () => { x: number; z: number } | null {
+    const spot = { x: 0, z: 0 };
+    return () => {
+      if (id === this.connection.myId) {
+        const state = this.connection.state;
+        if (!state) return null;
+        spot.x = state.x;
+        spot.z = state.z;
+        return spot;
+      }
+      const avatar = this.avatars.get(id);
+      if (!avatar) return null;
+      spot.x = avatar.x;
+      spot.z = avatar.z;
+      return spot;
+    };
+  }
+
+  /** Reads your arena bits once a frame: the mist going up or down, and your fight starting or ending. */
+  private syncArena(): void {
+    const state = this.connection.state;
+    if (!state) return;
+    const bits = Number.isFinite(state.arena) ? state.arena & (ARENA_FOG | ARENA_FIGHT) : 0;
+    const was = this.lastArenaBits;
+    if (bits === was) return;
+    const first = was === -1;
+    const fogUp = (bits & ARENA_FOG) !== 0;
+    if (first || ((was & ARENA_FOG) !== 0) !== fogUp) {
+      // The mist rising plays its own seal sound; remember when, so a fight starting with it doesn't seal twice.
+      if (this.fogGate.setUp(fogUp, !first)) this.sealHeardAt = performance.now();
+      // The lectern in the arena sleeps while the professor lives.
+      this.graces.setDormant(BOSS_GRACE_ID, fogUp, !first);
+    }
+    const fighting = (bits & ARENA_FIGHT) !== 0;
+    const fought = !first && (was & ARENA_FIGHT) !== 0;
+    this.lastArenaBits = bits;
+    if (fighting && !fought) this.onFightStart();
+    else if (!fighting && fought) this.onFightEnd();
+  }
+
+  /** You're in the fight: the name, the seal, the music. */
+  private onFightStart(): void {
+    this.fightVictory = false;
+    this.bossPhaseSeen = 1;
+    const me = this.connection.state;
+    if (me && me.deadTime > 0) return;
+    this.callbacks.onTitle?.({ kind: 'boss', title: BOSS_NAME, subtitle: BOSS_EPITHET });
+    sound.bossNameReveal();
+    if (performance.now() - this.sealHeardAt > SEAL_SOUND_GAP_MS) sound.fogSeal({ x: FOG_GATE.x, z: FOG_GATE.z });
+    this.fogGate.seal();
+    sound.preloadGroup('boss');
+    if (!this.musicOn) {
+      this.musicOn = true;
+      bossMusic.begin();
+    }
+    // Build the shaders a stance break and a critical need now, not mid-fight.
+    if (!this.critWarmed) {
+      this.critWarmed = true;
+      this.critFx.prewarm(this.psx.renderer);
+      this.psx.prewarm();
+    }
+  }
+
+  /** Your fight ended: a win plays its own music from onBossFell; anything else just fades the music away. */
+  private onFightEnd(): void {
+    if (!this.fightVictory) {
+      if (this.musicOn) {
+        this.musicOn = false;
+        bossMusic.abandon();
+      }
+      // Whatever the boss had in the air is no longer yours to see.
+      if (this.bossBar) this.fx.boss.reset(this.bossBar.id);
+    }
+    this.fightVictory = false;
+  }
+
+  /** Phase 2 has begun, from the bar or from the ascend landing. The music hears it once. */
+  private enterPhaseTwo(): void {
+    if (this.bossPhaseSeen === 2) return;
+    this.bossPhaseSeen = 2;
+    if (this.musicOn) bossMusic.phaseTwo();
+  }
+
+  /** The boss fell: its title card for everyone who saw it. */
+  private victoryTitle(name: string): void {
+    this.callbacks.onTitle?.({ kind: 'victory', title: VICTORY_TITLE, subtitle: `${name} ${VICTORY_DETAIL}` });
+  }
+
   /** The boss bar's numbers, checked: a broken entry is ignored rather than drawn. */
   private onBoss(boss: BossSnapshot | undefined): void {
     if (!Array.isArray(boss) || boss.length < 4) return;
@@ -1732,35 +2134,28 @@ export class GameClient {
     if (!Number.isFinite(id) || !Number.isFinite(hp) || !Number.isFinite(max) || max <= 0) return;
     const kind = CREATURES[kindIndex];
     if (!kind) return;
+    const fighters = Number.isFinite(boss[6]) ? Math.max(1, Math.min(99, Math.round(boss[6] as number))) : 1;
+    const phase = boss[7] === 2 ? 2 : 1;
     const now = performance.now();
     let bar = this.bossBar;
     if (!bar || bar.id !== id || (bar.deadAt > 0 && hp > 0)) {
-      bar = { id, name: kind.name, hp: max, max, stance: 0, stunLeft: 0, breaks: 0, seenAt: now, deadAt: 0 };
+      bar = { id, name: kind.name, hp: max, max, stance: 0, stunLeft: 0, breaks: 0, seenAt: now, deadAt: 0, fighters, phase };
       this.bossBar = bar;
-      // The fight is starting: build the shaders a stance break and a critical need now, not mid-fight.
-      if (!this.critWarmed) {
-        this.critWarmed = true;
-        this.critFx.prewarm(this.psx.renderer);
-        this.psx.prewarm();
-      }
     }
     bar.max = max;
     bar.hp = Math.max(0, Math.min(max, hp));
     bar.stance = Number.isFinite(stance) ? Math.max(0, Math.min(1, stance / 255)) : 0;
     bar.stunLeft = Number.isFinite(stunLeft) ? Math.max(0, Math.min(60, stunLeft / 10)) : 0;
+    bar.fighters = fighters;
+    bar.phase = phase;
     bar.seenAt = now;
     if (bar.hp === 0 && bar.deadAt === 0) bar.deadAt = now;
     if (bar.deadAt > 0) return;
-    // The bar only comes once it has noticed someone, which is when the fight, and its music, begin.
-    const me = this.connection.state;
-    if (!this.musicOn && me && me.deadTime <= 0) {
-      this.musicOn = true;
-      sound.preloadGroup('boss');
-      bossMusic.begin();
-      const at = this.creatures.chestOf(id);
-      if (at) sound.playGame('boss-roar', { x: at.x, z: at.z, duck: 0.4 });
-    }
-    bossMusic.setIntensity(1 - bar.hp / bar.max);
+    this.creatures.setBossPhase(id, phase);
+    this.fx.boss.setPhase(id, phase);
+    if (Number.isFinite(boss[8]) && Number.isFinite(boss[9])) this.fx.boss.crater(id, boss[8] as number, boss[9] as number);
+    if (phase === 2) this.enterPhaseTwo();
+    if (this.musicOn) bossMusic.setIntensity(1 - bar.hp / bar.max);
   }
 
   private bossHud(now: number, myX: number, myZ: number, free: boolean): BossHud | null {
@@ -1769,8 +2164,8 @@ export class GameClient {
     const since = now - (bar.deadAt > 0 ? bar.deadAt : bar.seenAt);
     if (since > BOSS_BAR_GONE_MS) {
       this.bossBar = null;
-      // Gone without a death: you left, it gave up, or it reset. The music fades and the usual comes back.
-      if (bar.deadAt === 0 && this.musicOn) {
+      // Gone without a death while you're no longer fighting. The music fades and the usual comes back.
+      if (bar.deadAt === 0 && this.musicOn && (this.lastArenaBits < 0 || (this.lastArenaBits & ARENA_FIGHT) === 0)) {
         this.musicOn = false;
         bossMusic.abandon();
       }
@@ -1786,6 +2181,8 @@ export class GameClient {
       stun: stunned ? Math.min(100, (bar.stunLeft / BOSS_STUN_SECONDS) * 100) : 0,
       breaks: bar.breaks,
       critReady: stunned && free && this.critReady(myX, myZ),
+      fighters: bar.fighters,
+      phase: bar.phase,
     };
   }
 
@@ -1864,13 +2261,15 @@ export class GameClient {
     }
     if (kill) {
       const kind = this.creatures.kindOf(id);
-      this.callbacks.onBanner('SLAIN', kind?.name ?? 'The boss');
+      this.victoryTitle(kind?.name ?? BOSS_NAME);
       this.onBossFell(id);
     }
   }
 
   /** The boss is dead: everything about its fight ends, and the music plays its victory. */
   private onBossFell(id: number): void {
+    this.fightVictory = true;
+    this.fx.boss.reset(id);
     if (this.bossBar?.id === id && this.bossBar.deadAt === 0) {
       this.bossBar.hp = 0;
       this.bossBar.deadAt = performance.now();
@@ -1930,6 +2329,7 @@ export class GameClient {
     const z = entry ? entry.z : avatar.z;
     this.fx.respawn({ x, y: 0, z });
     sound.playGame('respawn', id === this.connection.myId ? {} : { x, z });
+    if (id === this.connection.myId) this.callbacks.onArrived?.();
   }
 
   /** The counter climbs as your dust arrives, not when the server says so, or it would give the ending away. */
@@ -1997,6 +2397,7 @@ export class GameClient {
       this.graces.flare(grace.id);
       // Travelling is instant, so the camera goes along with no flight across the map.
       if (moved) {
+        this.lockCamera.reset();
         this.cameraTarget.set((mine.x + grace.x) / 2, REST_CAMERA_PIVOT, (mine.z + grace.z) / 2);
         this.yaw = wrapAngle(Math.atan2(grace.x - mine.x, grace.z - mine.z) + REST_CAMERA_SIDE);
       } else {
@@ -2011,6 +2412,7 @@ export class GameClient {
     if (!avatar) return;
     const swingChanged = avatar.info.stats.speed !== player.stats.speed;
     avatar.info = player;
+    avatar.derived = deriveStats(player.stats, avatar.weapon);
     avatar.plateDetail.textContent = `Level ${player.level} ${findClass(player.classId)?.name ?? ''}`;
     // A model's swing is built for one Speed, and has to match the server's attack timer.
     if (swingChanged) this.loadAvatarModel(player, avatar);
@@ -2028,15 +2430,23 @@ export class GameClient {
   private onRefused(reason: RefusalReason): void {
     sound.play('error');
     this.callbacks.onNotice(REFUSAL_TEXT[reason]);
+    this.callbacks.onRefused?.(reason, REFUSAL_TEXT[reason]);
   }
 
   /** What E would do where you're standing. A chest comes first, the same as on the server, which checks it all again. */
   private interactPrompt(x: number, z: number): string | null {
+    const state = this.connection.state;
+    if (!state || state.fogTime > 0) return null;
+    const fog = fogPrompt(x, z, state.arena, state.fogTime);
+    if (fog) return fog;
+    const fogUp = (state.arena & ARENA_FOG) !== 0;
     for (const chest of MAP.chests) {
       if (this.openedChests.has(chest.id)) continue;
       if (Math.hypot(chest.x - x, chest.z - z) <= INTERACT_RANGE) return 'to open';
     }
     for (const grace of this.world.graces) {
+      // The lectern can't be rested at while the professor lives.
+      if (fogUp && grace.boss) continue;
       if (Math.hypot(grace.x - x, grace.z - z) <= GRACE_REST_RANGE) return 'to rest';
     }
     return null;
@@ -2076,6 +2486,8 @@ export class GameClient {
     const mine = this.connection.state;
     if (!this.playing || !mine || mine.deadTime > 0) this.lockOn.release();
     else this.lockOn.update(frameSeconds, mine.x, mine.z);
+    // A boss up in the sky for its dive can't be locked onto.
+    if (this.lockOn.targetCreature !== 0 && this.creatures.isBossAirborne(this.lockOn.targetCreature)) this.lockOn.release();
     const aimAt = this.lockOn.targetCreature;
     if (aimAt !== this.sentAim) {
       this.sentAim = aimAt;
@@ -2091,13 +2503,14 @@ export class GameClient {
       }
       return input;
     });
+    this.syncArena();
 
     const local = this.connection.localPosition();
     if (local) {
       // Sitting, the view drifts to look between you and the grace, and comes down to your height.
       const rest = this.restGrace;
       if (rest) this.pivotGoal.set((local.x + rest.x) / 2, REST_CAMERA_PIVOT, (local.z + rest.z) / 2);
-      else this.pivotGoal.set(local.x, CAMERA_PIVOT_HEIGHT + this.bigLock * BIG_LOCK_PIVOT_RAISE, local.z);
+      else this.pivotGoal.set(local.x, CAMERA_PIVOT_HEIGHT, local.z);
       this.cameraTarget.lerp(this.pivotGoal, 1 - Math.exp(-frameSeconds * (rest ? REST_CAMERA_RATE : 14)));
       this.steerCamera(frameSeconds, local.x, local.z);
     }
@@ -2116,10 +2529,13 @@ export class GameClient {
       if (!avatar) continue;
       if (id === this.connection.myId) {
         const state = this.connection.state;
+        // Prediction's own numbers, so the drawn heavy matches the one being simulated.
+        if (this.connection.derived) avatar.derived = this.connection.derived;
         if (local && state) {
           this.updateAvatar(
             avatar, local.x, local.z, local.yaw, animationFor(state), state.attackCount, state.deadTime,
             state.moving, state.drinkTime, this.connection.localJumpTime(), state.criticalTime,
+            state.attackTime, state.heavy, state.charge,
             animSeconds, fxSeconds, frameSeconds,
           );
         }
@@ -2127,6 +2543,13 @@ export class GameClient {
         this.updateRemote(avatar, player, animSeconds, fxSeconds, frameSeconds);
       }
     }
+    const me = this.connection.state;
+    if (local && me) {
+      const myId = this.connection.myId;
+      if (me.fogTime > 0) this.fogGate.walkerAt(myId, local.x, local.z, me.fogTime);
+      if (me.pullTime > 0) this.fx.boss.dragged(local.x, local.z, me.pullX, me.pullZ);
+    }
+    this.fogGate.update(frameSeconds, this.camera.position.x, this.camera.position.z, me ? me.fogTime : 0);
     this.creatures.update(frameSeconds * worldScale, animSeconds, frameSeconds);
     this.lockOn.placeMarker();
 
@@ -2144,6 +2567,14 @@ export class GameClient {
     else this.world.update();
     this.psx.impact.update(frameSeconds);
     this.psx.render(this.world.scene, this.camera);
+
+    // The FPS counter: frames counted over about half a second.
+    this.fpsFrames += 1;
+    if (time - this.fpsSince >= FPS_SAMPLE_MS) {
+      this.fps = this.fpsSince > 0 ? Math.round((this.fpsFrames * 1000) / (time - this.fpsSince)) : 0;
+      this.fpsFrames = 0;
+      this.fpsSince = time;
+    }
 
     if (time - this.lastHud > HUD_INTERVAL_MS) {
       this.lastHud = time;
@@ -2167,6 +2598,9 @@ export class GameClient {
           dust: this.serverDust,
           graces: [...this.litGraces],
           boss: this.bossHud(performance.now(), state.x, state.z, state.deadTime <= 0 && state.criticalTime <= 0),
+          bossReturn: this.bossReturn,
+          travelBlock: travelBlock(state),
+          fps: this.showFps ? this.fps : undefined,
         });
       }
     }
@@ -2178,8 +2612,11 @@ export class GameClient {
     this.updateAvatar(
       avatar, frame.x, frame.z, frame.yaw, animationFor(frame), frame.attackCount, frame.deadTime,
       frame.moving, frame.drinkTime, frame.jumpTime, frame.criticalTime,
+      frame.attackTime, frame.heavy, frame.charge,
       animSeconds, fxSeconds, realSeconds,
     );
+    if (frame.fogTime > 0) this.fogGate.walkerAt(avatar.id, frame.x, frame.z, frame.fogTime);
+    if (frame.pullTime > 0) this.fx.boss.dragged(frame.x, frame.z, this.wellX, this.wellZ);
   }
 
   dispose(): void {
@@ -2198,6 +2635,9 @@ export class GameClient {
     document.removeEventListener('pointerlockchange', this.onPointerLockChange);
     this.canvas.removeEventListener('mousedown', this.onMouseDown);
     this.canvas.removeEventListener('wheel', this.onWheel);
+    this.canvas.removeEventListener('contextmenu', this.onContextMenu);
+    document.removeEventListener('mouseup', this.onMouseUp);
+    this.unsubscribeSettings();
     if (document.pointerLockElement === this.canvas) document.exitPointerLock();
     for (const id of [...this.avatars.keys()]) this.removeAvatar(id);
     for (const [timer, element] of this.critNumbers) {
@@ -2210,6 +2650,7 @@ export class GameClient {
     bossMusic.dispose();
     this.musicOn = false;
     this.critFx.dispose();
+    this.fogGate.dispose();
     this.creatures.dispose();
     this.fx.dispose();
     this.world.dispose();

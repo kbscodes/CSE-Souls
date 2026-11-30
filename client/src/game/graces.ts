@@ -26,6 +26,9 @@ const FADE_FROM = 95;
 const FADE_TO = 170;
 const LIGHT_UP_RATE = 1.4;
 const PULSE_DECAY = 1.5;
+/** How fast a dormant grace's glow fades in when it wakes, and out when it goes back to sleep. */
+const WAKE_RATE = 0.9;
+const SLEEP_RATE = 2.4;
 
 const GOLD = 'vec3(1.0, 0.68, 0.2)';
 const HOT = 'vec3(1.0, 0.86, 0.52)';
@@ -144,6 +147,13 @@ interface GraceLook {
   uLevel: { value: number };
   uFade: { value: number };
   pulse: number;
+  /**
+   * A dormant grace shows only its stones (a world prop): no light, pool, digits or shared light, whether it is lit
+   * or not. The boss grace sleeps while its boss lives.
+   */
+  dormant: boolean;
+  /** 0 asleep to 1 awake; the whole look is scaled by it, and hidden at 0. */
+  wake: number;
 }
 
 export class GraceField {
@@ -211,7 +221,33 @@ export class GraceField {
     digits.frustumCulled = false;
     group.add(ground, core, digits);
     this.scene.add(group);
-    return { id: grace.id, x: grace.x, z: grace.z, group, lit: false, uLit, uLevel, uFade, pulse: 0 };
+    // A boss's grace starts asleep; the game wakes it when the boss is down.
+    const dormant = grace.boss === true;
+    group.visible = !dormant;
+    return { id: grace.id, x: grace.x, z: grace.z, group, lit: false, uLit, uLevel, uFade, pulse: 0, dormant, wake: dormant ? 0 : 1 };
+  }
+
+  /**
+   * Puts a grace to sleep or wakes it. Asleep, only its stones show, whatever its lit state, and it never takes the
+   * shared light. Waking with animate fades its glow in (with a swell if it is lit); without, it is simply there.
+   */
+  setDormant(id: number, dormant: boolean, animate: boolean): void {
+    const look = this.looks.find((item) => item.id === id);
+    if (!look || look.dormant === dormant) {
+      if (look && !animate) look.wake = dormant ? 0 : 1;
+      return;
+    }
+    look.dormant = dormant;
+    if (!animate) {
+      look.wake = dormant ? 0 : 1;
+      look.group.visible = !dormant;
+    } else if (!dormant && look.lit) {
+      look.pulse = Math.max(look.pulse, 0.8);
+    }
+  }
+
+  isDormant(id: number): boolean {
+    return this.looks.find((item) => item.id === id)?.dormant ?? false;
   }
 
   /** animate is for the moment you light one. Graces you found earlier are simply lit when you arrive. */
@@ -235,16 +271,19 @@ export class GraceField {
     let nearestDistance = LIGHT_MAX_DISTANCE;
     for (const look of this.looks) {
       const distance = Math.hypot(look.x - playerX, look.z - playerZ);
-      look.group.visible = distance < FADE_TO;
+      if (look.dormant) look.wake = Math.max(0, look.wake - seconds * SLEEP_RATE);
+      else look.wake = Math.min(1, look.wake + seconds * WAKE_RATE);
+      look.group.visible = distance < FADE_TO && look.wake > 0;
       if (!look.group.visible) continue;
       const target = look.lit ? 1 : 0;
       look.uLit.value += (target - look.uLit.value) * (1 - Math.exp(-seconds * LIGHT_UP_RATE));
       look.pulse *= Math.exp(-seconds * PULSE_DECAY);
-      const fade = 1 - THREE.MathUtils.smoothstep(distance, FADE_FROM, FADE_TO);
+      const wake = look.wake * look.wake * (3 - 2 * look.wake);
+      const fade = (1 - THREE.MathUtils.smoothstep(distance, FADE_FROM, FADE_TO)) * wake;
       look.uFade.value = fade;
       // Unlit ones stay faintly visible, so that there's something to walk toward.
       look.uLevel.value = (0.2 + 0.8 * look.uLit.value + look.pulse * 1.4) * fade;
-      if (distance < nearestDistance) {
+      if (!look.dormant && distance < nearestDistance) {
         nearestDistance = distance;
         nearest = look;
       }
@@ -253,7 +292,8 @@ export class GraceField {
       const breath = 0.9 + 0.1 * Math.sin(this.uTime.value * 1.3 + nearest.id);
       this.light.position.x = nearest.x;
       this.light.position.z = nearest.z;
-      this.light.intensity = LIGHT_POWER * (0.15 + 0.85 * nearest.uLit.value + nearest.pulse) * breath;
+      const wake = nearest.wake * nearest.wake * (3 - 2 * nearest.wake);
+      this.light.intensity = LIGHT_POWER * (0.15 + 0.85 * nearest.uLit.value + nearest.pulse) * breath * wake;
     } else {
       this.light.intensity = 0;
     }

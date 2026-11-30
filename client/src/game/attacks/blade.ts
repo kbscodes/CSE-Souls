@@ -1,4 +1,5 @@
-import type { AttackKey, CriticalMoves, Pose, Vec3, WeaponMoves } from './types';
+import { HeavyId } from '../../../../shared/combat';
+import { heavyTimeline, type AttackKey, type CriticalMoves, type HeavyMoves, type Pose, type Vec3, type WeaponMoves } from './types';
 
 /*
  * Blades: quick, clean and committed. Each attack in a list starts where the one before it ended, so
@@ -741,6 +742,158 @@ const KATANA_CRITICAL: CriticalMoves = {
   ],
 };
 
+
+/*
+ * Crescent Bit, the katana's heavy. The blade drops and is drawn back low past the right hip, edge up, and the
+ * body sinks into a deep crouch with the shoulders wound right. It waits there dead still, breathing. Then one
+ * wide level cut from right to left, the right hand rolling palm up as the blade comes round, the front foot
+ * stamping as it passes the middle, and the arms end long with the blade flat out to the left. A slow flick,
+ * and back to guard.
+ */
+const CRESCENT = heavyTimeline(HeavyId.CrescentBit);
+
+/** The knuckles' direction for a blade along `head`, with the back of the hand facing `back`. */
+const knuckles = (head: Vec3, back: Vec3): Vec3 => [
+  back[1] * head[2] - back[2] * head[1],
+  back[2] * head[0] - back[0] * head[2],
+  back[0] * head[1] - back[1] * head[0],
+];
+const bladeAt = (grip: Vec3, head: Vec3, back: Vec3) => ({ grip, head, edge: knuckles(head, back) });
+
+/** Drawn back low past the right hip, the tip behind and down, the edge up. Back of the right hand out to the side. */
+const CRESCENT_HOLD_HEAD: Vec3 = [0.62, -0.36, -0.7];
+const CRESCENT_HOLD = bladeAt([0.26, -0.26, 0.08], CRESCENT_HOLD_HEAD, [0.75, 0, 0.67]);
+/** Palm up, the back of the hand to the floor: the roll a cut from the right needs. */
+const PALM_UP: Vec3 = [0, -1, 0];
+
+const KATANA_CRESCENT: HeavyMoves = {
+  // Nearly nothing: the stillness is the point.
+  chargeShake: 0.0025,
+  // A full charge sinks a little lower and brings the eyes up to the target.
+  chargedPose: { hips: [0.02, 0.4, -0.02], lean: 0.4, turn: 0.76, headPitch: 0.2 },
+  marks: { draw: CRESCENT.windup(0.35), crouch: CRESCENT.windup(0.7), cut: CRESCENT.release(0.5), slash: CRESCENT.hit, extend: CRESCENT.recover(0.3), flick: CRESCENT.recover(0.62) },
+  keys: [
+    // The tip drops and the knees give, the hands coming down toward the right hip.
+    {
+      at: CRESCENT.windup(0.35),
+      ...bladeAt([0.16, -0.24, 0.3], [0.4, -0.35, 0.85], [1, 0, 0.2]),
+      turn: 0.3,
+      hipTurn: 0,
+      hipTilt: 0.12,
+      lean: 0.24,
+      hips: [0.01, 0.26, 0],
+      footR: [0.14, 0.32, 0.08],
+      headPitch: 0.3,
+    },
+    // Drawn back past the hip, the shoulders winding right, the front foot sliding out low.
+    {
+      at: CRESCENT.windup(0.7),
+      ease: 'linear',
+      ...bladeAt([0.24, -0.27, 0.15], [0.7, -0.55, -0.45], [0.9, 0, 0.45]),
+      turn: 0.6,
+      hipTurn: 0.25,
+      hipTilt: 0.16,
+      lean: 0.32,
+      hips: [0.02, 0.34, -0.03],
+      footR: [0.15, 0.42, 0.04],
+      footL: [-0.2, -0.34, 0.07],
+      toeL: 0.6,
+    },
+    // The hold: the deep crouch, coiled and still, eyes on the target over the left shoulder.
+    {
+      at: CRESCENT.hold,
+      ease: 'easeOut',
+      hold: true,
+      ...CRESCENT_HOLD,
+      turn: 0.7,
+      hipTurn: 0.3,
+      hipTilt: 0.18,
+      lean: 0.34,
+      hips: [0.02, 0.36, -0.04],
+      footR: [0.15, 0.42, 0],
+      footL: [-0.2, -0.36, 0.07],
+      toeR: 0.02,
+      toeL: 0.65,
+      headFollow: 0,
+      headPitch: 0.28,
+    },
+    // The hips fire first: the blade swings out to the right, palm turning up, the front foot already moving.
+    {
+      at: CRESCENT.release(0.5),
+      ease: 'easeIn',
+      ...bladeAt([0.34, -0.2, 0.26], [0.96, -0.1, 0.25], PALM_UP),
+      turn: 0.25,
+      hipTurn: -0.05,
+      hipTilt: 0.16,
+      lean: 0.4,
+      hips: [0.01, 0.36, 0.2],
+      footR: [0.15, 0.6, 0.1],
+      footL: [-0.2, -0.3, 0.08],
+    },
+    // The cut passes the middle, dead level, as the front foot stamps.
+    {
+      at: CRESCENT.hit,
+      ease: 'linear',
+      impact: true,
+      ...bladeAt([0.04, -0.16, 0.52], [-0.25, 0, 0.97], PALM_UP),
+      turn: -0.25,
+      hipTurn: -0.35,
+      hipTilt: 0.18,
+      lean: 0.45,
+      hips: [-0.01, 0.36, 0.42],
+      footR: [0.15, 0.74, 0],
+      footL: [-0.18, -0.12, 0.08],
+      toeL: 0.5,
+    },
+    // Carried on round to the left without slowing.
+    {
+      at: CRESCENT.recover(0.12),
+      ease: 'linear',
+      ...bladeAt([-0.2, -0.17, 0.46], [-0.85, 0, 0.53], PALM_UP),
+      turn: -0.6,
+      hipTurn: -0.55,
+      lean: 0.45,
+      hips: [-0.03, 0.37, 0.44],
+    },
+    // Extended: arms long, the blade flat out to the left and a little behind.
+    {
+      at: CRESCENT.recover(0.3),
+      ease: 'easeOut',
+      ...bladeAt([-0.28, -0.14, 0.38], [-0.99, 0.02, 0.1], PALM_UP),
+      turn: -0.8,
+      hipTurn: -0.68,
+      hipTilt: 0.16,
+      lean: 0.42,
+      hips: [-0.04, 0.36, 0.42],
+    },
+    // Held out, perfectly still; only the weight settles.
+    { at: CRESCENT.recover(0.45), hips: [-0.04, 0.35, 0.42], lean: 0.41 },
+    // A slow flick: the tip drops away to the left and down, as if shaking the blade clean.
+    {
+      at: CRESCENT.recover(0.62),
+      ...bladeAt([-0.22, -0.24, 0.4], [-0.75, -0.55, 0.37], [-0.2, -0.95, 0.2]),
+      turn: -0.7,
+      hipTurn: -0.6,
+      lean: 0.36,
+      hips: [-0.03, 0.32, 0.38],
+    },
+    // Back to guard: the front foot steps home as the blade comes up the middle again.
+    {
+      at: CRESCENT.recover(0.82),
+      ...bladeAt([0.03, -0.2, 0.36], [-0.3, 0.35, 0.89], [0.7, -0.7, 0]),
+      turn: -0.3,
+      hipTurn: -0.3,
+      hipTilt: 0.12,
+      lean: 0.2,
+      hips: [0, 0.24, 0.18],
+      footR: [0.14, 0.4, 0.1],
+      footL: [-0.16, -0.24, 0.05],
+      toeL: 0.45,
+    },
+    { ...KATANA_IDLE, at: 1 },
+  ],
+};
+
 export const KATANA: WeaponMoves = {
   idleClip: 'Idle_Loop',
   runClip: 'Sprint_Loop',
@@ -749,6 +902,7 @@ export const KATANA: WeaponMoves = {
   stance: { idle: KATANA_IDLE, walk: KATANA_WALK, run: KATANA_RUN },
   attacks: [{ keys: KATANA_CUT }, { keys: KATANA_RETURN }, { keys: KATANA_THRUST }],
   critical: KATANA_CRITICAL,
+  heavy: KATANA_CRESCENT,
 };
 
 /*

@@ -1,4 +1,5 @@
 import type { Appearance, ClassId, Stats } from '../../shared/classes';
+import { closeLiveSockets } from './liveSockets';
 
 export interface SessionUser {
   username: string;
@@ -132,6 +133,8 @@ export const api = {
   },
 
   async logout(): Promise<void> {
+    // The game's sockets close first, so nothing keeps playing on a session that is about to end.
+    closeLiveSockets();
     await request('/logout', { method: 'POST', headers: sessionHeaders() });
     sessionXsrfToken = null;
   },
@@ -155,6 +158,14 @@ export const api = {
 
   selectSave: (slot: number) =>
     request<{ active: number }>('/api/saves/select', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...sessionHeaders() },
+      body: JSON.stringify({ slot }),
+    }),
+
+  /** Deletes one of your own saves. The server refuses the one in play. */
+  deleteSave: (slot: number) =>
+    request<{ deleted: number }>('/api/saves/delete', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...sessionHeaders() },
       body: JSON.stringify({ slot }),

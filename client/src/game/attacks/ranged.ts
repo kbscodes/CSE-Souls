@@ -1,4 +1,5 @@
-import type { Attack, AttackKey, CriticalMoves, Ease, FreeHand, Pose, RootKey, SpeedKey, StanceLife, Vec3, WeaponMoves } from './types';
+import { HeavyId } from '../../../../shared/combat';
+import { heavyTimeline, type Attack, type AttackKey, type CriticalMoves, type Ease, type FreeHand, type HeavyMoves, type Pose, type RootKey, type SpeedKey, type StanceLife, type Vec3, type WeaponMoves } from './types';
 
 /*
  * Archery: a right-handed archer holds the bow in the left hand and draws with the right. `edge` is
@@ -399,6 +400,86 @@ const LONGBOW_CRITICAL: CriticalMoves = {
   keys: LONGBOW_CRITICAL_KEYS,
 };
 
+
+/*
+ * Piercing Bit, the longbow's heavy. The same steps into the stance as the shot, but the bow goes up higher and
+ * canted over, and the string comes all the way back to the cheek. It holds there at full draw with a fine tremor,
+ * then lets go: the string snaps to nothing in one frame and the bow arm punches out toward the target.
+ */
+const PIERCE = heavyTimeline(HeavyId.PiercingBit);
+/** The bow canted over to the left at full draw, the arrow along its forward line. */
+const PIERCE_CANT: Vec3 = [-0.34, 0.94, 0];
+
+const LONGBOW_PIERCE: HeavyMoves = {
+  chargeShake: 0.004,
+  // A full charge creeps the string a little further and cants the bow further over.
+  chargedPose: { draw: 1.03, turn: 1.44, lean: 0.08, head: [-0.4, 0.92, 0], hips: [0, 0.13, 0.04] },
+  marks: { nock: 0.23, raise: 0.37, anchor: 0.43, release: PIERCE.hit, recoil: PIERCE.recover(0.2) },
+  keys: withSteps([
+    // Reaches back to the quiver at the right hip, while the weight sinks and the shoulders start round.
+    { at: 0.1, ease: 'easeIn', grip: [-0.3, -0.31, 0.25], head: [0.05, 0.93, 0.32], edge: [0.05, -0.32, 0.93],
+      draw: 0, nock: 0, hips: [0.03, 0.1, -0.03], hipTurn: 0.34, turn: 0.42, lean: 0.1, headFollow: 0,
+      freeHand: { position: [0.2, -0.16, -0.24], fingers: 0.55 } },
+    { at: 0.15, ease: 'linear', grip: [-0.28, -0.16, 0.42], head: [0.05, 0.98, 0.12], edge: [0.05, -0.12, 0.98],
+      nock: 0.02, hips: [0.03, 0.105, -0.02], hipTurn: 0.46, turn: 0.56, lean: 0.09,
+      freeHand: { position: [0.2, -0.15, -0.25], fingers: 0.9 } },
+    // Nocked in front of the belt.
+    { at: 0.23, ease: 'linear', grip: [-0.2, 0.06, 0.52], head: [-0.1, 0.99, 0.02], edge: [0.03, 0, 1],
+      nock: 1, hips: [0.02, 0.11, 0.0], hipTurn: 0.72, turn: 0.88, lean: 0.06,
+      freeHand: { position: [-0.08, -0.03, 0.29], fingers: 0.8 } },
+    // Raised high and canting over, the body squaring up behind the line.
+    { at: 0.3, ease: 'linear', grip: [-0.02, 0.32, 0.55], head: [-0.24, 0.97, 0.02], edge: [0.02, 0.05, 1],
+      draw: 0.3, hips: [0.01, 0.105, 0.0], hipTurn: 0.9, turn: 1.12, lean: 0.02 },
+    // Highest: the draw starts from above, a big readable wind-up.
+    { at: 0.37, ease: 'linear', grip: [0.05, 0.46, 0.62], head: [-0.26, 0.95, -0.14], edge: [0, 0.2, 1],
+      draw: 0.7, hips: [0, 0.1, 0.01], hipTurn: 1.02, turn: 1.26, lean: 0 },
+    // Down to the anchor, the string at the cheek.
+    { at: 0.43, ease: 'easeOut', grip: [0.08, 0.27, 0.79], head: PIERCE_CANT, edge: [0, 0, 1],
+      draw: 0.95, hips: [0, 0.1, 0.04], hipTurn: 1.08, turn: 1.36, lean: 0.05 },
+    // The hold: past the usual full draw, everything locked behind the arrow.
+    { at: PIERCE.hold, hold: true, grip: [0.085, 0.262, 0.8], head: PIERCE_CANT, draw: 1, hipTurn: 1.1, turn: 1.4, lean: 0.06,
+      freeHand: { position: [0.1, 0.28, -0.24], fingers: 0.6 } },
+    // A last creep of the string, then nothing between it and the release.
+    { at: PIERCE.release(0.85), ease: 'linear', grip: [0.086, 0.26, 0.802], draw: 1 },
+    { at: PIERCE.hit, ease: 'linear', impact: true, draw: 0 },
+    // The bow arm punches out toward the target and the draw hand flies back past the ear.
+    { at: PIERCE.recover(0.2), ease: 'easeOut', grip: [0, 0.27, 0.86], head: [-0.3, 0.95, 0.06], edge: [-0.1, 0.05, 1],
+      nock: 0, turn: 1.6, lean: -0.04, hipTurn: 1.16, hips: [0, 0.12, -0.04],
+      freeHand: { position: [0.13, 0.28, -0.33], fingers: 0.35 } },
+    // Holds the follow-through, watching it go.
+    { at: 0.76, grip: [-0.04, 0.23, 0.76], head: [-0.3, 0.95, 0.06], turn: 1.48, lean: 0.03, hips: [0, 0.1, 0.03],
+      freeHand: { position: [0.16, 0.2, -0.3], fingers: 0.4 } },
+    { at: 0.85, ease: 'easeIn', grip: [-0.28, -0.02, 0.52], head: [0.05, 0.88, 0.4], edge: [0.05, -0.38, 0.9],
+      turn: 1.02, hipTurn: 0.8, hips: [0.01, 0.095, 0.02], lean: 0.05,
+      freeHand: { position: [0.22, -0.2, 0.05], fingers: 0.45 } },
+    { at: 0.92, ease: 'linear', grip: [-0.3, -0.28, 0.28], head: [0.05, 0.93, 0.28], edge: [0.05, -0.28, 0.93],
+      turn: 0.66, hipTurn: 0.46, hips: [0.01, 0.09, 0.01], lean: 0.07,
+      freeHand: { position: [0.23, -0.36, 0.08], fingers: 0.5 } },
+    { ...BOW_IDLE, at: 1, ease: 'easeOut' },
+  ], [
+    // The shot's footwork: one low step in for each foot, and one out.
+    { at: 0.1, footL: [-0.13, 0.13, 0.04], footR: [0.15, -0.11, 0], toeL: 0.05, toeR: 0.5 },
+    { at: 0.13, footL: [-0.12, 0.15, 0.085], toeL: -0.1 },
+    { at: 0.18, footL: [-0.07, 0.22, 0.1], toeL: -0.45 },
+    { at: 0.215, footL: [-0.03, 0.27, 0.08], toeL: -0.72 },
+    { at: 0.235, footL: [-0.03, 0.27, 0] },
+    { at: 0.25, footR: [0.15, -0.11, 0.04] },
+    { at: 0.27, footR: [0.14, -0.12, 0.085], toeR: 0.8 },
+    { at: 0.31, footR: [0.09, -0.18, 0.1], toeR: 1.2 },
+    { at: 0.335, footR: [0.05, -0.22, 0.08], toeR: 1.38 },
+    { at: 0.35, footR: [0.05, -0.22, 0] },
+    { at: 0.77, footL: [-0.03, 0.27, 0.04] },
+    { at: 0.79, footL: [-0.04, 0.26, 0.085], toeL: -0.6 },
+    { at: 0.83, footL: [-0.09, 0.19, 0.1], toeL: -0.25 },
+    { at: 0.855, footL: [-0.13, 0.13, 0.08], toeL: 0.05 },
+    { at: 0.875, footL: [-0.13, 0.13, 0], footR: [0.05, -0.22, 0.04] },
+    { at: 0.895, footR: [0.06, -0.21, 0.085], toeR: 1.1 },
+    { at: 0.93, footR: [0.12, -0.15, 0.09], toeR: 0.75 },
+    { at: 0.95, footR: [0.15, -0.11, 0.07], toeR: 0.5 },
+    { at: 0.97, footR: [0.15, -0.11, 0] },
+  ]),
+};
+
 export const LONGBOW: WeaponMoves = {
   idleClip: 'Idle_Loop',
   runClip: 'Sprint_Loop',
@@ -407,6 +488,7 @@ export const LONGBOW: WeaponMoves = {
   stance: { idle: BOW_IDLE, walk: BOW_WALK, run: LONGBOW_RUN },
   attacks: [{ keys: LONGBOW_SHOT }],
   critical: LONGBOW_CRITICAL,
+  heavy: LONGBOW_PIERCE,
 };
 
 /*

@@ -1,4 +1,5 @@
-import type { Attack, AttackKey, CriticalMoves, ItemPose, Pose, Vec3, WeaponMoves } from './types';
+import { HeavyId } from '../../../../shared/combat';
+import { heavyTimeline, type Attack, type AttackKey, type CriticalMoves, type HeavyMoves, type ItemPose, type Pose, type Vec3, type WeaponMoves } from './types';
 
 /*
  * The arcanist's three weapons. The list order matches shared/combat.ts. Hit times: all three land at 0.5.
@@ -470,6 +471,131 @@ const STAFF_CRITICAL: CriticalMoves = {
   ],
 };
 
+
+/*
+ * Binary Lance, the staff's heavy. The free hand takes the shaft, the left foot steps through and the right stays
+ * planted behind, and the staff goes up in both hands pointing high and forward. It tips down level at the
+ * target and holds there, the body leaning in as it charges, then one hard drive of the head straight out,
+ * and the recoil walks the caster back a step.
+ */
+const LANCE = heavyTimeline(HeavyId.BinaryLance);
+
+const STAFF_LANCE: HeavyMoves = {
+  chargeShake: 0.006,
+  chargedPose: { lean: 0.32, hips: [0.02, 0.22, 0.1], grip: [0.22, 0, 0.27], turn: 0.95 },
+  marks: { grasp: LANCE.windup(0.25), raise: LANCE.windup(0.6), level: LANCE.windup(0.85), thrust: LANCE.hit, recoil: LANCE.recover(0.35) },
+  keys: [
+    // The free hand rises to the shaft.
+    { at: LANCE.windup(0.25), grip: [0.26, -0.06, 0.27], head: [0.04, 1, 0.05], edge: [-0.12, -0.05, 1], hips: [0.01, 0.12, 0], hipTurn: 0.1, turn: 0.25, lean: 0.06, freeHand: { position: [0.02, 0, 0.32], fingers: 0.45 } },
+    // Both hands: raised high and forward, the left foot stepping through, the right planted behind.
+    {
+      at: LANCE.windup(0.6),
+      oneHand: false,
+      grip: [0.14, 0.2, 0.28],
+      head: [0, 0.85, 0.53],
+      edge: [-0.05, -0.53, 0.85],
+      reach: -0.22,
+      hips: [0.02, 0.14, -0.02],
+      hipTurn: 0.4,
+      turn: 0.75,
+      lean: -0.05,
+      headPitch: -0.05,
+      footL: [-0.14, 0.26, 0.1],
+      footR: [0.14, -0.1, 0],
+      toeR: 0.5,
+    },
+    // Tipping down toward the target, the front foot landing.
+    {
+      at: LANCE.windup(0.85),
+      ease: 'linear',
+      grip: [0.18, 0.12, 0.28],
+      head: [-0.06, 0.55, 0.83],
+      edge: [0, -0.83, 0.55],
+      reach: -0.23,
+      hips: [0.02, 0.17, 0.02],
+      hipTurn: 0.5,
+      turn: 0.85,
+      lean: 0.1,
+      footL: [-0.14, 0.36, 0],
+      toeL: -0.1,
+      footR: [0.15, -0.12, 0],
+      toeR: 0.7,
+    },
+    // The hold: level at the target, side-on, the left hand far up the shaft.
+    {
+      at: LANCE.hold,
+      ease: 'easeOut',
+      hold: true,
+      grip: [0.22, 0.02, 0.24],
+      head: [-0.1, 0.1, 0.99],
+      edge: [0, -0.99, 0.1],
+      reach: -0.24,
+      hips: [0.02, 0.18, 0.04],
+      hipTurn: 0.55,
+      hipTilt: 0.08,
+      turn: 0.9,
+      lean: 0.2,
+      headFollow: 0,
+      headPitch: 0.05,
+    },
+    // A short draw back through the hands, the front foot lifting...
+    { at: LANCE.release(0.45), ease: 'easeOut', grip: [0.25, 0.03, 0.16], reach: -0.25, hips: [0.03, 0.18, 0], lean: 0.16, turn: 0.95, footL: [-0.14, 0.4, 0.1] },
+    // ...and the drive: the head goes straight out as the foot stamps and the hips throw in behind it.
+    {
+      at: LANCE.hit,
+      ease: 'easeIn',
+      impact: true,
+      grip: [0.2, 0.04, 0.46],
+      head: [-0.1, 0.1, 0.99],
+      edge: [0, -0.99, 0.1],
+      reach: -0.16,
+      hips: [0, 0.22, 0.26],
+      hipTurn: 0.2,
+      hipTilt: 0.16,
+      turn: 0.65,
+      lean: 0.38,
+      footL: [-0.14, 0.52, 0],
+      footR: [0.15, -0.12, 0.06],
+    },
+    { at: LANCE.recover(0.12), ease: 'easeOut', grip: [0.2, 0.03, 0.48], lean: 0.4, hips: [0, 0.23, 0.28] },
+    // The recoil: the staff kicks up and the caster gives ground, the front foot coming back.
+    {
+      at: LANCE.recover(0.35),
+      grip: [0.24, 0, 0.22],
+      head: [-0.08, 0.3, 0.95],
+      edge: [0, -0.95, 0.3],
+      reach: -0.24,
+      hips: [0.02, 0.14, -0.04],
+      hipTurn: 0.45,
+      hipTilt: 0.04,
+      turn: 0.7,
+      lean: 0.08,
+      footL: [-0.14, 0.3, 0.12],
+      footR: [0.15, -0.12, 0],
+    },
+    // The left hand lets go and the staff comes upright again.
+    {
+      at: LANCE.recover(0.6),
+      oneHand: true,
+      grip: [0.28, -0.08, 0.26],
+      head: [-0.02, 0.95, 0.3],
+      edge: [-0.1, -0.3, 0.95],
+      hips: [0.01, 0.12, 0],
+      hipTurn: 0.12,
+      hipTilt: 0,
+      turn: 0.3,
+      lean: 0.1,
+      footL: [-0.13, 0.13, 0],
+      footR: [0.13, -0.07, 0.06],
+      toeL: 0.1,
+      toeR: 0.2,
+      freeHand: { position: [-0.04, -0.14, 0.28], fingers: 0.42 },
+    },
+    { at: LANCE.recover(0.82), grip: [0.29, -0.12, 0.24], head: [0.02, 1, 0.08], edge: [-0.15, -0.08, 1], hips: [0.01, 0.1, 0], hipTurn: 0.08, turn: 0.15, lean: 0.06, footR: [0.13, -0.07, 0], freeHand: STAFF_FREE_HAND },
+    { ...STAFF_IDLE, at: 1 },
+  ],
+};
+
 export const MAGIC_STAFF: WeaponMoves = {
   idleClip: 'Idle_Loop',
   runClip: 'Jog_Fwd_Loop',
@@ -478,6 +604,7 @@ export const MAGIC_STAFF: WeaponMoves = {
   stance: { idle: STAFF_IDLE, walk: STAFF_WALK, run: STAFF_RUN },
   attacks: [STAFF_THRUST, STAFF_SLAM],
   critical: STAFF_CRITICAL,
+  heavy: STAFF_LANCE,
 };
 
 /* Wand and book: a fencer's slightly side-on stance, with the wand low and the book held to read from. */
@@ -795,6 +922,96 @@ const WAND_CRITICAL: CriticalMoves = {
   ],
 };
 
+
+/*
+ * Bit Swarm, the wand's heavy. The tome comes up open and the wand draws a small circle over its pages, then
+ * points straight up over the book and holds there, gathering. The release is one wide fan of the wand from
+ * right to left in front of the body, the front foot stepping in, and the tome is lowered again after.
+ */
+const SWARM = heavyTimeline(HeavyId.BitSwarm);
+const SWARM_CIRCLE: Vec3 = [0.02, 0.22, 0.3];
+const SWARM_KNUCKLES: Vec3 = [0, -0.6, 0.8];
+const swirl = (degrees: number) => {
+  const a = (degrees * Math.PI) / 180;
+  const head: Vec3 = [-0.25 + 0.35 * Math.sin(a), 0.75 + 0.2 * Math.cos(a), 0.55];
+  return {
+    grip: [SWARM_CIRCLE[0] + 0.06 * Math.sin(a), SWARM_CIRCLE[1] + 0.06 * Math.cos(a), SWARM_CIRCLE[2]] as Vec3,
+    head,
+    edge: square(head, SWARM_KNUCKLES),
+  };
+};
+const BOOK_HELD_HIGH: ItemPose = { grip: [-0.2, 0.12, 0.36], head: [-0.98, 0, 0.18], edge: [0.12, 0.6, 0.79] };
+const SWARM_HOLD_HEAD: Vec3 = [-0.15, 0.95, 0.25];
+const SWARM_FAN_START: Vec3 = [0.55, 0.45, 0.7];
+const SWARM_FAN_END: Vec3 = [-0.75, 0.05, 0.66];
+const SWARM_FAN_OUT: Vec3 = [-0.6, 0, 0.8];
+
+const WAND_SWARM: HeavyMoves = {
+  chargeShake: 0.005,
+  chargedPose: { grip: [0.05, 0.36, 0.26], hips: [-0.01, 0.17, -0.03], lean: -0.06 },
+  marks: { book: SWARM.windup(0.25), circle: SWARM.windup(0.4), fan: SWARM.release(0.5), burst: SWARM.hit, lower: SWARM.recover(0.7) },
+  keys: [
+    // The tome comes up open in front of the chest, the wand rising toward it.
+    { at: SWARM.windup(0.25), grip: [0.2, 0.12, 0.3], head: [-0.2, 0.7, 0.68], edge: square([-0.2, 0.7, 0.68], SWARM_KNUCKLES), hips: [-0.01, 0.12, 0], hipTurn: -0.2, turn: -0.3, lean: 0.04, off: BOOK_OPEN },
+    // One small circle over the pages.
+    ...[90, 180, 270, 360].map((degrees, k): AttackKey => ({ at: SWARM.windup(0.4 + 0.15 * k), ease: 'linear', ...swirl(degrees) })),
+    // The hold: the wand straight up over the open book, the book lifted to meet it.
+    {
+      at: SWARM.hold,
+      ease: 'easeOut',
+      hold: true,
+      grip: [0.06, 0.3, 0.28],
+      head: SWARM_HOLD_HEAD,
+      edge: square(SWARM_HOLD_HEAD, SWARM_KNUCKLES),
+      hips: [-0.01, 0.14, -0.02],
+      hipTurn: -0.2,
+      turn: -0.3,
+      lean: -0.02,
+      headPitch: 0,
+      footR: [0.11, 0.26, 0],
+      off: BOOK_HELD_HIGH,
+    },
+    // Swung out to the right to begin the fan, the front foot lifting.
+    { at: SWARM.release(0.5), ease: 'linear', grip: [0.32, 0.16, 0.3], head: SWARM_FAN_START, edge: square(SWARM_FAN_START, [0, -1, 0]), hipTurn: -0.1, turn: -0.05, lean: 0.04, footR: [0.11, 0.32, 0.1] },
+    // Through the middle as the foot lands: the swarm goes out.
+    {
+      at: SWARM.hit,
+      ease: 'linear',
+      impact: true,
+      grip: [0.18, 0.06, 0.56],
+      head: [-0.1, 0.08, 0.99],
+      edge: [-0.5, -0.86, 0.05],
+      hips: [-0.03, 0.17, 0.14],
+      hipTurn: -0.36,
+      hipTilt: 0.08,
+      turn: -0.5,
+      lean: 0.18,
+      footR: [0.11, 0.42, 0],
+      footL: [-0.12, -0.26, 0.04],
+      off: BOOK_LIFTED,
+    },
+    // On round to the left, wide.
+    { at: SWARM.recover(0.18), ease: 'linear', grip: [0, 0.04, 0.5], head: SWARM_FAN_END, edge: square(SWARM_FAN_END, [-0.4, -0.9, -0.3]), hipTurn: -0.5, turn: -0.75, lean: 0.2 },
+    { at: SWARM.recover(0.4), ease: 'easeOut', grip: [0.05, -0.02, 0.48], head: SWARM_FAN_OUT, edge: square(SWARM_FAN_OUT, [-0.3, -0.95, -0.1]), turn: -0.65, off: BOOK_RAISED },
+    // The tome comes down to the reading hand and the front foot steps home.
+    {
+      at: SWARM.recover(0.7),
+      grip: [0.22, -0.08, 0.42],
+      head: [-0.3, 0.25, 0.92],
+      edge: [-0.2, -0.95, 0.15],
+      hips: [-0.02, 0.12, 0.05],
+      hipTurn: -0.3,
+      hipTilt: 0.02,
+      turn: -0.42,
+      lean: 0.1,
+      footR: [0.11, 0.34, 0.1],
+      footL: [-0.12, -0.26, 0],
+      off: BOOK_POSE,
+    },
+    { ...WAND_IDLE, at: 1, off: BOOK_POSE },
+  ],
+};
+
 export const WAND_AND_BOOK: WeaponMoves = {
   idleClip: 'Idle_Loop',
   runClip: 'Jog_Fwd_Loop',
@@ -804,6 +1021,7 @@ export const WAND_AND_BOOK: WeaponMoves = {
   offStance: { idle: BOOK_POSE, walk: BOOK_WALK, run: BOOK_RUN },
   attacks: [WAND_FLICK, WAND_SWEEP],
   critical: WAND_CRITICAL,
+  heavy: WAND_SWARM,
 };
 
 /*
@@ -1329,6 +1547,82 @@ const QUARTERSTAFF_CRITICAL: CriticalMoves = {
   ],
 };
 
+
+/*
+ * Cipher Whirl, the quarterstaff's heavy. The staff winds back behind the left shoulder with the whole body
+ * twisted after it, knees bent, and holds there trembling. The release whips it round in one sweep, hips first:
+ * from behind on the left, across the front, and on round to the right as far as the short end lets the
+ * shoulders go. Then it is caught and brought back to guard.
+ */
+const WHIRL = heavyTimeline(HeavyId.CipherWhirl);
+
+const QUARTERSTAFF_WHIRL: HeavyMoves = {
+  chargeShake: 0.01,
+  chargedPose: { turn: -0.82, hipTurn: -0.42, hips: [-0.05, 0.26, -0.07], head: [-0.68, 0.45, -0.6] },
+  marks: { wind: WHIRL.windup(0.35), sweep: WHIRL.release(0.4), spin: WHIRL.hit, round: WHIRL.recover(0.32), catch: WHIRL.recover(0.5) },
+  keys: [
+    {
+      at: WHIRL.windup(0.35),
+      grip: [0.26, -0.08, 0.22],
+      head: [-0.62, 0.5, 0.6],
+      edge: [0.2, -0.65, 0.73],
+      reach: -0.46,
+      hips: [-0.02, 0.12, -0.02],
+      hipTurn: 0.1,
+      turn: 0.1,
+      lean: 0.05,
+      footL: [-0.11, 0.2, 0],
+    },
+    { at: WHIRL.windup(0.7), ease: 'linear', grip: [0.24, -0.04, 0.3], head: [-0.92, 0.32, 0.15], edge: [0.2, -0.3, 0.92], reach: -0.44, hips: [-0.03, 0.15, -0.04], hipTurn: -0.15, turn: -0.3, lean: 0.03, footL: [-0.11, 0.2, 0.05] },
+    // The hold: wound right round to the left, the end high behind the shoulder, knees bent under it.
+    {
+      at: WHIRL.hold,
+      ease: 'easeOut',
+      hold: true,
+      grip: [0.2, -0.02, 0.3],
+      head: [-0.72, 0.4, -0.56],
+      edge: [0.25, -0.2, 0.95],
+      reach: -0.42,
+      hips: [-0.04, 0.2, -0.06],
+      hipTurn: -0.35,
+      hipTilt: 0.04,
+      turn: -0.7,
+      lean: 0.05,
+      headFollow: 0,
+      footL: [-0.13, 0.22, 0],
+      footR: [0.17, -0.2, 0],
+      toeL: -0.05,
+      toeR: 0.8,
+    },
+    // The hips go first; the staff is still behind.
+    { at: WHIRL.release(0.4), ease: 'easeIn', grip: [0.22, -0.06, 0.33], head: [-0.9, 0.3, -0.12], edge: [0.2, -0.3, 0.92], reach: -0.44, hips: [-0.02, 0.18, 0.02], hipTurn: 0.1, turn: -0.3, lean: 0.1, footL: [-0.12, 0.3, 0.08] },
+    { at: WHIRL.release(0.72), ease: 'linear', grip: [0.2, -0.1, 0.36], head: [-0.62, 0.2, 0.75], edge: [0.1, -0.7, 0.68], reach: -0.34, hips: [0, 0.2, 0.1], hipTurn: 0.4, turn: 0.15, lean: 0.2, footL: [-0.12, 0.4, 0.04] },
+    // Across the front at full speed, the front foot down.
+    {
+      at: WHIRL.hit,
+      ease: 'linear',
+      impact: true,
+      ...staffAt([0.15, -0.12, 0.41], [-0.3, 0, 0.95]),
+      reach: -0.25,
+      hips: [0.01, 0.22, 0.18],
+      hipTurn: 0.55,
+      hipTilt: 0.12,
+      turn: 0.6,
+      lean: 0.28,
+      footL: [-0.12, 0.46, 0],
+      footR: [0.16, -0.2, 0.05],
+      toeL: -0.05,
+    },
+    // On round to the right, the left hand sliding down the shaft to let it go further.
+    { at: WHIRL.recover(0.15), ease: 'linear', ...staffAt([0.32, -0.13, 0.1], [0.6, -0.02, 0.8]), reach: -0.16, hips: [0.03, 0.22, 0.16], hipTurn: 0.75, turn: 1.05, lean: 0.3 },
+    { at: WHIRL.recover(0.32), ease: 'easeOut', ...staffAt([0.32, -0.13, 0.02], [0.78, 0, 0.62]), reach: -0.15, hips: [0.03, 0.22, 0.15], hipTurn: 0.82, hipTilt: 0.14, turn: 1.25, lean: 0.3, footR: [0.16, -0.2, 0] },
+    // Caught: both hands take it back up in front, the front foot lifting to come home.
+    { at: WHIRL.recover(0.5), ...staffAt([0.24, -0.1, 0.16], [0.3, 0.4, 0.86]), reach: -0.3, hips: [0.02, 0.16, 0.08], hipTurn: 0.55, hipTilt: 0.08, turn: 0.8, lean: 0.16, footL: [-0.12, 0.42, 0.1] },
+    { at: WHIRL.recover(0.72), ...staffAt([0.25, -0.16, 0.08], [-0.22, 0.38, 0.9]), reach: -0.44, hips: [0.01, 0.13, 0.02], hipTurn: 0.4, hipTilt: 0.03, turn: 0.58, lean: 0.12, footL: [-0.11, 0.22, 0.06] },
+    { ...QUARTERSTAFF_IDLE, at: 1 },
+  ],
+};
+
 export const QUARTERSTAFF: WeaponMoves = {
   idleClip: 'Idle_Loop',
   runClip: 'Jog_Fwd_Loop',
@@ -1337,4 +1631,5 @@ export const QUARTERSTAFF: WeaponMoves = {
   stance: { idle: QUARTERSTAFF_IDLE, walk: QUARTERSTAFF_WALK, run: QUARTERSTAFF_RUN },
   attacks: [QUARTERSTAFF_SIDE, QUARTERSTAFF_OVERHEAD, QUARTERSTAFF_POKE],
   critical: QUARTERSTAFF_CRITICAL,
+  heavy: QUARTERSTAFF_WHIRL,
 };

@@ -35,9 +35,9 @@ interface FailureCount {
 const accountFailures = new Map<string, FailureCount>();
 const ipFailures = new Map<string, FailureCount>();
 
-function bump(counts: Map<string, FailureCount>, key: string, now: number): void {
+function bump(counts: Map<string, FailureCount>, key: string, now: number, windowMs = FAILURE_WINDOW_MS): void {
   const entry = counts.get(key);
-  if (!entry || entry.resetAt <= now) counts.set(key, { count: 1, resetAt: now + FAILURE_WINDOW_MS });
+  if (!entry || entry.resetAt <= now) counts.set(key, { count: 1, resetAt: now + windowMs });
   else entry.count += 1;
 }
 
@@ -74,10 +74,74 @@ export const loginThrottle = {
   },
 };
 
+const REGISTER_WINDOW_MS = 60 * 60 * 1000;
+/**
+ * New accounts per IP address per hour. The audit suggested 20, but the classroom demo's 20 to 50 players all reach
+ * the server from one address (the Docker gateway on Docker Desktop, or the campus NAT), so 20 would lock half the
+ * class out of signing up. 100 still stops a script from making accounts by the thousand.
+ */
+const MAX_REGISTRATIONS_PER_IP = 100;
+const registrations = new Map<string, FailureCount>();
+
+/** Sign-up throttle, per IP address. Checked and counted before the slow bcrypt hash. */
+export const registerThrottle = {
+  isBlocked(ip: string): boolean {
+    return isOver(registrations, ip, MAX_REGISTRATIONS_PER_IP, Date.now());
+  },
+  /** Every request that passed validation counts, whether or not the name turns out to be free. */
+  recordAttempt(ip: string): void {
+    bump(registrations, ip, Date.now(), REGISTER_WINDOW_MS);
+  },
+};
+
+/** bcrypt is slow on purpose. A burst of logins would otherwise queue unbounded work on libuv's small thread pool. */
+const BCRYPT_MAX_RUNNING = 4;
+const BCRYPT_MAX_WAITING = 100;
+
+/** Thrown when too many password checks are already running and waiting. The route answers 503. */
+export class BcryptBusyError extends Error {
+  constructor() {
+    super('bcrypt queue full');
+    this.name = 'BcryptBusyError';
+  }
+}
+
+let bcryptRunning = 0;
+const bcryptWaiting: Array<() => void> = [];
+
+function releaseBcrypt(): void {
+  const next = bcryptWaiting.shift();
+  if (next) next();
+  else bcryptRunning -= 1;
+}
+
+/**
+ * Runs a bcrypt hash or compare with at most BCRYPT_MAX_RUNNING at once and BCRYPT_MAX_WAITING queued (first in,
+ * first out). Beyond that it rejects at once with BcryptBusyError instead of letting the queue grow.
+ */
+export function withBcrypt<T>(work: () => Promise<T>): Promise<T> {
+  const run = (): Promise<T> => {
+    let result: Promise<T>;
+    try {
+      result = work();
+    } catch (error) {
+      result = Promise.reject(error);
+    }
+    return result.finally(releaseBcrypt);
+  };
+  if (bcryptRunning < BCRYPT_MAX_RUNNING) {
+    bcryptRunning += 1;
+    return run();
+  }
+  if (bcryptWaiting.length >= BCRYPT_MAX_WAITING) return Promise.reject(new BcryptBusyError());
+  // The slot passes straight from the finishing job to this one, so bcryptRunning stays the same.
+  return new Promise<void>((resolve) => bcryptWaiting.push(resolve)).then(run);
+}
+
 // Keeps the maps from growing forever when someone guesses random usernames.
 setInterval(() => {
   const now = Date.now();
-  for (const counts of [accountFailures, ipFailures]) {
+  for (const counts of [accountFailures, ipFailures, registrations]) {
     for (const [key, entry] of counts) {
       if (entry.resetAt <= now) counts.delete(key);
     }

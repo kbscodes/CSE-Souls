@@ -5,21 +5,43 @@
  * sockets or the database, which come in through WorldHooks.
  */
 import {
-  BOSS_BAR_RANGE,
+  ARENA_FOG,
+  arenaArrival,
+  canEnterFog,
+  fogWalkStart,
+  FOG_WALK_SECONDS,
+  gateAcross,
+  gateAlong,
+  isAtFogFromInside,
+  isBossGrace,
+  isInsideArena,
+  type GateSpot,
+} from '../../../shared/arena.js';
+import {
+  BOSS_FIGHT,
   BOSS_MOVES,
+  bossDamageScale,
   BossMove,
+  BossShotForm,
   CRITICAL_DAMAGE_MULTIPLIER,
   inCritWindow,
   packStance,
   packStunLeft,
   type BossMoveId,
+  type BossShotFormId,
 } from '../../../shared/boss.js';
 import { CLASSES, isStatKey, MAX_STAT, type StatKey } from '../../../shared/classes.js';
 import { collide, segmentBlocked } from '../../../shared/collision.js';
 import {
   attackDamage,
+  charged,
+  chargedCount,
+  chargeShare,
   CRITICAL_SECONDS,
+  heavyDamage,
+  heavyStagger,
   inMeleeArc,
+  isFullCharge,
   staggerPower,
   RESPAWN_SECONDS,
   INTERACT_RANGE,
@@ -30,6 +52,10 @@ import {
   type MeteorShape,
   type ProjectileShape,
   steerToward,
+  type BeamHeavy,
+  type BurstHeavy,
+  type SweepHeavy,
+  type VolleyHeavy,
   type WeaponStats,
 } from '../../../shared/combat.js';
 import { isHostile } from '../../../shared/creatures.js';
@@ -39,18 +65,24 @@ import {
   GRACE_REST_RANGE,
   GRACE_SEATS,
   graceSeat,
+  REST_COOLDOWN_SECONDS,
   REST_DANGER_RADIUS,
+  TRAVEL_COOLDOWN_SECONDS,
+  travelBlock,
 } from '../../../shared/graces.js';
+import { BOSS_GRACE_FALLBACK_ID, FOG_GATE } from '../../../shared/layout.js';
 import { MAP } from '../../../shared/mapData.js';
 import type { MapCamp, MapChest, MapGrace } from '../../../shared/mapTypes.js';
 import {
   FLAG_ATTACK,
   FLAG_DODGE,
+  FLAG_HEAVY,
+  FLAG_HEAVY_HOLD,
   FLAG_INTERACT,
   FLAG_JUMP,
   FLAG_POTION,
   FLAG_RUN,
-  MAX_FLAGS,
+  flagsValid,
   packSnapshot,
   type GameEvent,
   type PlayerInfo,
@@ -58,10 +90,11 @@ import {
   type ServerMessage,
 } from '../../../shared/protocol.js';
 import {
-  attackHitThisStep,
+  attackMomentThisStep,
   createState,
   criticalImpactThisStep,
   deriveStats,
+  HEAVY_NONE,
   isInvulnerable,
   MAX_POTIONS,
   PLAYER_RADIUS,
@@ -73,6 +106,7 @@ import {
   type SimInput,
   type SimState,
 } from '../../../shared/sim.js';
+import { BossArena } from './arena.js';
 import { Creature, CreatureField, Mode, type CreatureTarget } from './creatures.js';
 
 export const MAX_QUEUED_INPUTS = 30;
@@ -99,6 +133,22 @@ const CREATURES_PER_SNAPSHOT = 40;
 const CREATURE_VIEW_RADIUS = 90;
 const EVENT_VIEW_RADIUS = 70;
 const EVENTS_PER_SNAPSHOT = 32;
+/** Most boss projectiles in the air at once. A launch past this is skipped. */
+export const MAX_BOSS_SHOTS = 18;
+/** Pressing interact at the mist from inside says "sealed" at most this often. */
+const SEALED_NOTICE_SECONDS = 1;
+/** A 'too_soon' refusal is sent at most this often per player, however fast the presses come. */
+const NOTICE_SECONDS = 1;
+/**
+ * Menu actions (travel, stand, upgrade, aim) per player: a bucket of ACTION_TOKENS refilling ACTION_TOKENS a second.
+ * Aiming is sent whenever the lock changes, so it costs a quarter. An action with no token left is dropped.
+ */
+const ACTION_TOKENS = 8;
+const AIM_ACTION_COST = 0.25;
+/** A burst heavy's centre is pulled out of walls by this much, like a meteor's spot. */
+const HEAVY_CLEARANCE = 0.3;
+/** Step for walking a heavy's reach out to the first wall. */
+const HEAVY_WALL_STEP = 0.25;
 /** These only matter for someone standing still, so checking a few times a second is plenty. */
 const DISCOVER_CHECK_TICKS = 6;
 const DANGER_CHECK_TICKS = 15;
@@ -106,7 +156,7 @@ const FIRST_BLOOD_KILLS = 1;
 const BEAST_HUNTER_KILLS = 10;
 /** A boss fight is long, so anyone who hit it in the last minute shares the loot. */
 const BOSS_LOOT_WINDOW_SECONDS = 60;
-/** Given for helping kill the Great Bull. The row is in migrations/004_bull_boss.sql. */
+/** Given for helping defeat Hartlof The Bull. The row is in migrations/004_bull_boss.sql (described again in 005 and 007). */
 export const BOSS_ACHIEVEMENT = 'bull_slayer';
 
 /** SimInput plus the one button that isn't part of movement prediction. */
@@ -143,8 +193,9 @@ export function parseInput(raw: unknown): ServerInput | null {
   // Finite isn't enough: values like 1e308 overflow to NaN inside the simulation.
   if (!Number.isSafeInteger(seq) || seq < 0) return null;
   if (Math.abs(mx) > MAX_INPUT_AXIS || Math.abs(mz) > MAX_INPUT_AXIS || Math.abs(yaw) > MAX_INPUT_YAW) return null;
-  if (!Number.isInteger(flags) || flags < 0 || flags > MAX_FLAGS) return null;
-  return {
+  // A mask check, not a range: 64 is outside the contract even though it is smaller than MAX_FLAGS.
+  if (!flagsValid(flags)) return null;
+  const input: ServerInput = {
     seq,
     mx,
     mz,
@@ -156,6 +207,10 @@ export function parseInput(raw: unknown): ServerInput | null {
     jump: (flags & FLAG_JUMP) !== 0,
     interact: (flags & FLAG_INTERACT) !== 0,
   };
+  // Only present when set, so an input without the heavy button looks exactly as it always has.
+  if ((flags & FLAG_HEAVY) !== 0) input.heavy = true;
+  if ((flags & FLAG_HEAVY_HOLD) !== 0) input.heavyHold = true;
+  return input;
 }
 
 /** Something a player asked for that isn't movement. Everything is checked again when it's carried out. */
@@ -230,6 +285,17 @@ export interface WorldPlayer extends CreatureTarget {
   eventsSeen: number;
   /** The boss this player's critical is on, while state.criticalTime runs. Only the server sets it. */
   critTarget: Creature | null;
+  /** World time before which pressing interact at the mist from inside says nothing more. */
+  sealedNoticeAt: number;
+  /** World time before which another travel is refused 'too_soon'. */
+  travelReadyAt: number;
+  /** World time before which sitting down again is refused 'too_soon'. */
+  restReadyAt: number;
+  /** World time before which another 'too_soon' notice is not sent. */
+  noticeAt: number;
+  /** handleAction's token bucket, refilled by world time since actionTokensAt. */
+  actionTokens: number;
+  actionTokensAt: number;
 }
 
 /** How the world reaches everything outside it. */
@@ -264,7 +330,8 @@ export interface WorldConfig {
 
 const LOAD_TEST_KINDS = ['wolf', 'deer', 'stag', 'fox', 'bull'];
 const LOAD_TEST_CAMP_SIZE = 5;
-const LOAD_TEST_RING = 40;
+// Inside the spawn clearing, so the load test's camps sit on open ground near the players.
+const LOAD_TEST_RING = 18;
 const LOAD_TEST_MAX_CREATURES = 1000;
 
 /**
@@ -311,6 +378,10 @@ interface Projectile {
   /** Creatures a crescent has already cut, or that the swing behind it already hit. */
   cut: Set<Creature> | null;
   hits: number;
+  /** The HeavyId that set it off, or -1 for an ordinary attack. Its hits carry it ('hit'.hv). */
+  heavy: number;
+  /** The heavy that set it off was fully charged ('hit'.fc). */
+  full: boolean;
 }
 
 interface Meteor {
@@ -325,15 +396,31 @@ interface Meteor {
   styleIndex: number;
 }
 
-/** A boss fireball. Only ever hurts players, so it's kept apart from players' shots, which only hurt creatures. */
+/**
+ * A boss projectile: a Bit Bolt, a Fork Bomb orb or one of its shards. Only ever hurts fighters, so it's kept apart
+ * from players' shots, which only hurt creatures. Its numbers are copied in at launch, already scaled.
+ */
 interface BossShot {
   id: number;
   boss: Creature;
+  form: BossShotFormId;
   x: number;
   z: number;
   dirX: number;
   dirZ: number;
+  speed: number;
   remaining: number;
+  radius: number;
+  damage: number;
+  move: BossMoveId;
+  /** The fighter a fork orb homes in on, or null to fly straight. */
+  target: WorldPlayer | null;
+  /** Radians it may turn each tick toward its target. */
+  turnPerTick: number;
+  /** Seconds since launch. */
+  age: number;
+  /** A fork orb splits at this age; Infinity for the rest. */
+  forkAt: number;
 }
 
 interface QueuedEvent {
@@ -357,6 +444,8 @@ export class World {
   readonly projectiles: Projectile[] = [];
   readonly meteors: Meteor[] = [];
   readonly bossShots: BossShot[] = [];
+  /** Who is in the boss fight, worked out every tick. */
+  readonly arena: BossArena;
   time = 0;
   tickNumber = 0;
 
@@ -369,32 +458,49 @@ export class World {
   private snapshotStamp = 0;
   private scratch: Creature[] = [];
   private readonly steered = { x: 0, z: 1 };
+  /** A heavy's working point: a burst's centre walked out to the first wall. Reused, so a heavy allocates no point. */
+  private readonly heavySpot = { x: 0, z: 0, dirX: 0, dirZ: 1 };
   private scratchDistance = new Map<Creature, number>();
   private nearCreatures: Creature[] = [];
   private nearDistances: number[] = [];
   /** The boss health bar for this round of snapshots, or '' when there's none to show. */
   private bossBar = '';
-  private bossBarX = 0;
-  private bossBarZ = 0;
+  /** ',"r":N' while the boss is down, for players near its arena, or ''. */
+  private bossTimer = '';
+  private bossTimerX = 0;
+  private bossTimerZ = 0;
+  /** The grace inside the boss's arena, if the map has one. */
+  private readonly bossGrace: MapGrace | null;
+  private readonly gateSpot: GateSpot = { x: 0, z: 0, yaw: 0 };
 
   constructor(
     private hooks: WorldHooks,
     private config: WorldConfig = MAP,
   ) {
     this.random = config.random ?? Math.random;
+    // eslint-disable-next-line @typescript-eslint/no-this-alias
+    const world = this;
     this.field = new CreatureField(
       config.camps,
       config.graces,
       {
         players: this.players,
+        // The arena is made just below; the field only asks for fighters once the world ticks.
+        get fighters() {
+          return world.arena.fighters;
+        },
+        isFighter: (target) => this.arena.isFighter(target),
         bite: (creature, target) => this.bite(creature, target as WorldPlayer),
-        bossHurt: (boss, target, move, damage, fromX, fromZ) =>
-          this.hurt(boss, target as WorldPlayer, damage, fromX, fromZ, move),
-        bossFireball: (boss, x, z, yaw) => this.launchBossShot(boss, x, z, yaw),
+        bossHurt: (boss, target, move, damage, fromX, fromZ, knock) =>
+          this.hurt(boss, target as WorldPlayer, damage, fromX, fromZ, move, knock),
+        bossShot: (boss, x, z, yaw, form, target) => this.launchBossShot(boss, x, z, yaw, form, target as WorldPlayer | null),
+        clearBossShots: (boss) => this.clearBossShots(boss),
         emit: (event, x, z, about) => this.emit(event, x, z, about),
       },
       this.random,
     );
+    this.arena = new BossArena(this.players, this.field);
+    this.bossGrace = config.graces.find(isBossGrace) ?? null;
   }
 
   addPlayer(setup: PlayerSetup): WorldPlayer {
@@ -403,7 +509,9 @@ export class World {
     const derived = deriveStats(stats, weapon);
     // A save that has rested somewhere starts there. The save holds an id, so a stale one just means the spawn.
     const rested = setup.respawnGrace === null ? undefined : findGrace(this.config.graces, setup.respawnGrace);
-    const home = rested ? { x: rested.x, z: rested.z, radius: RESPAWN_SCATTER } : this.config.spawn;
+    // The boss's own grace is only a way back while the boss is down; otherwise it's just outside the gate (R10).
+    const restedHome = rested ? this.usableHome(rested) : undefined;
+    const home = restedHome ? { x: restedHome.x, z: restedHome.z, radius: RESPAWN_SCATTER } : this.config.spawn;
     const angle = this.random() * Math.PI * 2;
     const distance = Math.sqrt(this.random()) * home.radius;
     const state = createState(home.x + Math.cos(angle) * distance, home.z + Math.sin(angle) * distance, derived);
@@ -441,6 +549,12 @@ export class World {
       gone: false,
       attackers: 0,
       critTarget: null,
+      sealedNoticeAt: 0,
+      travelReadyAt: 0,
+      restReadyAt: 0,
+      noticeAt: 0,
+      actionTokens: ACTION_TOKENS,
+      actionTokensAt: this.time,
     };
     this.players.push(player);
     return player;
@@ -471,6 +585,8 @@ export class World {
     this.moveBossShots();
     this.landMeteors();
     this.field.step(this.tickNumber);
+    // Who is in the boss fight, from where everyone ended up this tick. It also sets everyone's arena bits.
+    this.arena.step();
     for (const player of this.players) {
       if (!player.selfChanged) continue;
       player.selfChanged = false;
@@ -519,16 +635,20 @@ export class World {
       state.staggerTime > 0 ||
       state.drinkTime > 0 ||
       state.jumpTime > 0 ||
-      state.criticalTime > 0
+      state.criticalTime > 0 ||
+      // So a silent browser is still walked through the mist by the server.
+      state.fogTime > 0
     );
   }
 
   /** One step of the shared movement rules, firing the attack at the exact step it reaches its hit moment. */
   private stepOnce(player: WorldPlayer, input: ServerInput): void {
     const { state, derived } = player;
-    // Attacking a stunned boss from its window becomes a critical in place of a swing.
-    if (input.attack) this.tryStartCritical(player);
+    // Attacking a stunned boss from its window becomes a critical in place of a swing, from either button. Once it
+    // starts, criticalTime makes stepPlayer ignore the press, so no heavy begins under it.
+    if (input.attack || input.heavy) this.tryStartCritical(player);
     const attackBefore = state.attackTime;
+    const heavyBefore = state.heavy;
     const potionsBefore = state.potions;
     const criticalBefore = state.criticalTime;
     // stepPlayer ignores input during a critical and applies its travel when it ends.
@@ -536,14 +656,71 @@ export class World {
     if (state.potions < potionsBefore) {
       this.emit({ k: 'drink', v: player.id }, state.x, state.z, player.id);
     }
-    if (attackHitThisStep(attackBefore, state.attackTime, derived) && state.deadTime <= 0) this.fireAttack(player);
+    // A heavy runs on attackTime too, so it must never fire the light attack as it passes that moment.
+    const moment = attackMomentThisStep(attackBefore, heavyBefore, state, derived);
+    if (moment === 'light' && state.deadTime <= 0) this.fireAttack(player);
+    else if (moment === 'heavy' && state.deadTime <= 0) this.fireHeavy(player);
     if (criticalBefore > 0) {
       if (criticalImpactThisStep(criticalBefore, state.criticalTime)) this.landCritical(player);
       if (state.criticalTime <= 0) player.critTarget = null;
       return;
     }
-    // A chest in reach comes first, so that resting nearby can't get in the way of opening it.
-    if (input.interact && state.deadTime <= 0 && !this.tryOpenChest(player)) this.tryRest(player);
+    if (!input.interact || state.deadTime > 0 || state.fogTime > 0) return;
+    // The fog gate comes first, then a chest in reach, so that resting nearby can't get in the way of opening it.
+    if (this.tryEnterFog(player) || this.trySealedNotice(player)) return;
+    if (!this.tryOpenChest(player)) this.tryRest(player);
+  }
+
+  /* The fog gate. The sim makes the mist solid and walks people through it; only the server starts a walk. */
+
+  /**
+   * Starts a walk in through the mist for a player standing in front of it, free to act, while the boss lives.
+   * Their place comes from the server's own state: the start line in front of where they already stand.
+   */
+  private tryEnterFog(player: WorldPlayer): boolean {
+    const { state } = player;
+    if (player.gone || state.deadTime > 0 || state.resting > 0 || this.isBusy(player)) return false;
+    if (!this.arena.bossAlive || !canEnterFog(state.x, state.z)) return false;
+    const spot = fogWalkStart(state.x, state.z, this.gateSpot);
+    state.x = spot.x;
+    state.z = spot.z;
+    state.yaw = spot.yaw;
+    state.fogTime = FOG_WALK_SECONDS;
+    state.dodgeTime = 0;
+    state.attackTime = 0;
+    state.heavy = HEAVY_NONE;
+    state.charge = 0;
+    state.drinkTime = 0;
+    state.jumpTime = 0;
+    state.staggerTime = 0;
+    state.knockX = 0;
+    state.knockZ = 0;
+    state.pullTime = 0;
+    state.moving = 0;
+    this.emit({ k: 'fogEnter', v: player.id, x: round2(spot.x), z: round2(spot.z) }, spot.x, spot.z, player.id);
+    return true;
+  }
+
+  /** A fighter pushing at the mist from inside is told it won't let them out. Uses up the press either way. */
+  private trySealedNotice(player: WorldPlayer): boolean {
+    const { state } = player;
+    if (!this.arena.isFighter(player) || !isAtFogFromInside(state.x, state.z)) return false;
+    if (this.time >= player.sealedNoticeAt) {
+      player.sealedNoticeAt = this.time + SEALED_NOTICE_SECONDS;
+      this.refuse(player, 'fog_sealed');
+    }
+    return true;
+  }
+
+  /** True while the mist is up and a straight move from one point to the other passes through it. */
+  private crossesMist(fromX: number, fromZ: number, toX: number, toZ: number): number {
+    if (!this.arena.bossAlive) return -1;
+    const before = gateAlong(fromX, fromZ);
+    const after = gateAlong(toX, toZ);
+    if ((before > 0 && after > 0) || (before < 0 && after < 0) || before === after) return -1;
+    const share = before / (before - after);
+    const across = gateAcross(fromX + (toX - fromX) * share, fromZ + (toZ - fromZ) * share);
+    return across >= -FOG_GATE.halfWidth && across <= FOG_GATE.halfWidth ? share : -1;
   }
 
   private respawn(player: WorldPlayer): void {
@@ -564,16 +741,28 @@ export class World {
     this.emit({ k: 'respawn', v: player.id }, state.x, state.z, player.id);
   }
 
+  /**
+   * Where a rested grace brings someone back. The boss's own grace only does while the boss is down (R10): while it
+   * lives that is Mistgate Vigil, just outside the gate, so nobody reappears inside a fight.
+   */
+  private usableHome(grace: MapGrace): MapGrace | undefined {
+    if (!isBossGrace(grace) || !this.arena.bossAlive) return grace;
+    return findGrace(this.config.graces, BOSS_GRACE_FALLBACK_ID);
+  }
+
   /** The last grace rested at, then the nearest one this save has lit, then the nearest of all, then the spawn. */
   private homeFor(player: WorldPlayer): { x: number; z: number } {
     const { graces, spawn } = this.config;
     const { state } = player;
     const rested = player.respawnGrace === null ? undefined : findGrace(graces, player.respawnGrace);
-    if (rested) return rested;
-    const lit = graces.filter((grace) => player.graces.has(grace.id));
+    const restedHome = rested ? this.usableHome(rested) : undefined;
+    if (restedHome) return restedHome;
+    const bossUp = this.arena.bossAlive;
+    const usable = graces.filter((grace) => !(bossUp && isBossGrace(grace)));
+    const lit = usable.filter((grace) => player.graces.has(grace.id));
     let home: { x: number; z: number } = spawn;
     let best = Infinity;
-    for (const grace of lit.length > 0 ? lit : graces) {
+    for (const grace of lit.length > 0 ? lit : usable) {
       const squared = (grace.x - state.x) ** 2 + (grace.z - state.z) ** 2;
       if (squared < best) {
         best = squared;
@@ -589,6 +778,8 @@ export class World {
     state.health = 0;
     state.deadTime = RESPAWN_SECONDS;
     state.attackTime = 0;
+    state.heavy = HEAVY_NONE;
+    state.charge = 0;
     state.dodgeTime = 0;
     state.drinkTime = 0;
     state.staggerTime = 0;
@@ -596,6 +787,7 @@ export class World {
     state.knockZ = 0;
     state.moving = 0;
     state.criticalTime = 0;
+    state.pullTime = 0;
     player.critTarget = null;
     this.hooks.credit(player, { deaths: 1 });
     this.emit({ k: 'death', v: player.id }, state.x, state.z, player.id);
@@ -608,9 +800,19 @@ export class World {
 
   /**
    * Every creature's blow lands here, bites and boss moves alike, so stagger, knockback, death and events
-   * follow one set of rules. move is a BossMove id, or -1 for a bite. True if it landed.
+   * follow one set of rules. move is a BossMove id, or -1 for a bite. knock scales the knockback: the knock
+   * direction's length, which the sim moves at knock x KNOCKBACK_SPEED, so prediction agrees from the snapshot.
+   * True if it landed.
    */
-  private hurt(creature: Creature, player: WorldPlayer, damage: number, fromX: number, fromZ: number, move: BossMoveId | -1): boolean {
+  private hurt(
+    creature: Creature,
+    player: WorldPlayer,
+    damage: number,
+    fromX: number,
+    fromZ: number,
+    move: BossMoveId | -1,
+    knock = 1,
+  ): boolean {
     const { state, derived } = player;
     if (state.deadTime > 0 || isInvulnerable(state, derived)) return false;
     // A blow always stands you up. The menu closes with it, on the player's own screen.
@@ -628,11 +830,15 @@ export class World {
     const dx = state.x - fromX;
     const dz = state.z - fromZ;
     const distance = Math.sqrt(dx * dx + dz * dz);
-    state.knockX = distance > 0 ? dx / distance : Math.sin(creature.yaw);
-    state.knockZ = distance > 0 ? dz / distance : Math.cos(creature.yaw);
+    // Never trust a knock that isn't a sane number: it would fling the player through the map.
+    const scale = Number.isFinite(knock) && knock > 0 ? Math.min(knock, 4) : 1;
+    state.knockX = (distance > 0 ? dx / distance : Math.sin(creature.yaw)) * scale;
+    state.knockZ = (distance > 0 ? dz / distance : Math.cos(creature.yaw)) * scale;
     state.staggerTime = STAGGER_SECONDS;
-    // Being knocked off balance interrupts a swing or a roll already under way.
+    // Being knocked off balance interrupts a swing, a heavy or a roll already under way.
     state.attackTime = 0;
+    state.heavy = HEAVY_NONE;
+    state.charge = 0;
     state.dodgeTime = 0;
     return true;
   }
@@ -647,6 +853,8 @@ export class World {
     const { state } = player;
     if (player.gone || state.deadTime > 0 || state.criticalTime > 0 || state.resting > 0) return false;
     if (state.attackTime > 0 || state.dodgeTime > 0 || state.staggerTime > 0) return false;
+    // Only someone in the fight can land one (R14).
+    if (!this.arena.isFighter(player)) return false;
     for (const boss of this.field.bosses) {
       if (!this.field.canBeCritted(boss)) continue;
       if (!inCritWindow(boss.x, boss.z, boss.yaw, state.x, state.z)) continue;
@@ -655,6 +863,8 @@ export class World {
       state.criticalTime = CRITICAL_SECONDS;
       if (boss.x !== state.x || boss.z !== state.z) state.yaw = Math.atan2(boss.x - state.x, boss.z - state.z);
       state.attackTime = 0;
+      state.heavy = HEAVY_NONE;
+      state.charge = 0;
       state.dodgeTime = 0;
       state.drinkTime = 0;
       state.staggerTime = 0;
@@ -687,7 +897,7 @@ export class World {
   /** The critical's one blow: big, past stance and poise, and it counts for loot like any other hit. */
   private landCritical(player: WorldPlayer): void {
     const boss = player.critTarget;
-    if (!boss || !boss.alive || !this.field.isCritBy(boss, player)) return;
+    if (!boss || !boss.alive || !this.field.isCritBy(boss, player) || !this.arena.isFighter(player)) return;
     this.field.markCritLanded(boss);
     const damage = player.damage * CRITICAL_DAMAGE_MULTIPLIER;
     const healthBefore = boss.health;
@@ -720,7 +930,7 @@ export class World {
       targets.length = 0;
       distances.clear();
       for (const creature of this.field.creatures) {
-        if (!creature.alive) continue;
+        if (!creature.alive || this.field.untouchable(creature)) continue;
         const dx = creature.x - state.x;
         const dz = creature.z - state.z;
         if (!inMeleeArc(dx, dz, state.yaw, melee, creature.kind.radius)) continue;
@@ -776,6 +986,8 @@ export class World {
       crescent: null,
       cut: null,
       hits: 0,
+      heavy: -1,
+      full: false,
     });
     this.emit(
       {
@@ -816,6 +1028,8 @@ export class World {
       crescent: shape,
       cut: swung ?? new Set<Creature>(),
       hits: 0,
+      heavy: -1,
+      full: false,
     });
     this.emit(
       {
@@ -835,6 +1049,297 @@ export class World {
       state.z,
       player.id,
     );
+  }
+
+  /* Heavy attacks (SPEC2.md section 3.4). Each runs once, at its hit moment, from the server's own state. */
+
+  /**
+   * A heavy attack reached its hit moment. The charge, the facing and the position are the server's own; the
+   * browser only ever said the button was down. The 'heavy' event goes first, so effects play even on a miss.
+   */
+  private fireHeavy(player: WorldPlayer): void {
+    const heavy = player.derived.heavy;
+    if (!heavy || player.gone) return;
+    const { state } = player;
+    const share = chargeShare(heavy, state.charge);
+    const full = isFullCharge(share);
+    const damage = heavyDamage(heavy, player.damage, share);
+    const power = heavyStagger(heavy, player.stagger, share);
+    const dirX = Math.sin(state.yaw);
+    const dirZ = Math.cos(state.yaw);
+    // A beam's reach is worked out first, because its event says how far it went.
+    const clear = heavy.kind === 'beam' ? this.beamReach(state.x, state.z, dirX, dirZ, charged(heavy.length, heavy.chargedLength, share)) : 0;
+    const event: Extract<GameEvent, { k: 'heavy' }> = {
+      k: 'heavy',
+      by: player.id,
+      h: heavy.id,
+      x: round2(state.x),
+      z: round2(state.z),
+      yaw: round2(state.yaw),
+      c: round2(share),
+    };
+    if (full) event.f = 1;
+    if (heavy.kind === 'beam') event.l = round2(clear);
+    this.emit(event, state.x, state.z, player.id);
+    switch (heavy.kind) {
+      case 'burst':
+        this.heavyBurst(player, heavy, share, damage, power, full);
+        break;
+      case 'wave':
+      case 'pierce':
+        this.heavySweep(player, heavy, share, damage, power, full);
+        break;
+      case 'beam':
+        this.heavyBeam(player, heavy, share, damage, power, full, clear);
+        break;
+      case 'volley':
+        this.heavyVolley(player, heavy, share, damage, power, full);
+        break;
+      default:
+        break;
+    }
+  }
+
+  /** Bitquake and Cipher Whirl: everything round a point ahead (or round the attacker), walls sheltering. */
+  private heavyBurst(player: WorldPlayer, heavy: BurstHeavy, share: number, damage: number, power: number, full: boolean): void {
+    const { state } = player;
+    const spot = this.heavySpot;
+    spot.x = state.x;
+    spot.z = state.z;
+    spot.dirX = Math.sin(state.yaw);
+    spot.dirZ = Math.cos(state.yaw);
+    if (heavy.ahead > 0) {
+      const aheadX = state.x + spot.dirX * heavy.ahead;
+      const aheadZ = state.z + spot.dirZ * heavy.ahead;
+      // Slammed into a wall it cracks the ground on this side of it, never behind it.
+      if (segmentBlocked(state.x, state.z, aheadX, aheadZ)) {
+        this.stopAtWall(spot, heavy.ahead);
+      } else {
+        spot.x = aheadX;
+        spot.z = aheadZ;
+      }
+    }
+    collide(spot, HEAVY_CLEARANCE);
+    const centreX = spot.x;
+    const centreZ = spot.z;
+    const radius = charged(heavy.radius, heavy.chargedRadius, share);
+    const max = chargedCount(heavy.maxTargets, heavy.chargedMaxTargets, share);
+    const targets = this.scratch;
+    const distances = this.scratchDistance;
+    targets.length = 0;
+    distances.clear();
+    for (const creature of this.field.creatures) {
+      if (!creature.alive || this.field.untouchable(creature)) continue;
+      const dx = creature.x - centreX;
+      const dz = creature.z - centreZ;
+      const squared = dx * dx + dz * dz;
+      const limit = radius + creature.kind.radius;
+      if (squared > limit * limit) continue;
+      targets.push(creature);
+      distances.set(creature, squared);
+    }
+    targets.sort((a, b) => distances.get(a)! - distances.get(b)!);
+    let hits = 0;
+    for (const creature of targets) {
+      if (hits >= max) break;
+      if (segmentBlocked(centreX, centreZ, creature.x, creature.z)) continue;
+      this.hitCreature(creature, player, damage, power, player.styleIndex, heavy.id, full);
+      hits += 1;
+    }
+  }
+
+  /**
+   * Crescent Bit and Piercing Bit: a band flying forward on the crescent path. No swing comes first, so the band
+   * starts at the attacker and cuts whatever is at their feet on its first tick. Walls stop it; the mist swallows it.
+   */
+  private heavySweep(player: WorldPlayer, heavy: SweepHeavy, share: number, damage: number, power: number, full: boolean): void {
+    const { state } = player;
+    const shape: CrescentShape = {
+      speed: heavy.speed,
+      range: round2(charged(heavy.range, heavy.chargedRange, share)),
+      splash: 0,
+      maxTargets: chargedCount(heavy.maxTargets, heavy.chargedMaxTargets, share),
+      width: round2(charged(heavy.width, heavy.chargedWidth, share)),
+      damageShare: 1,
+      staggerShare: 1,
+    };
+    const id = this.nextProjectileId++;
+    this.projectiles.push({
+      id,
+      owner: player,
+      x: state.x,
+      z: state.z,
+      dirX: Math.sin(state.yaw),
+      dirZ: Math.cos(state.yaw),
+      remaining: shape.range,
+      shape,
+      damage,
+      stagger: power,
+      styleIndex: player.styleIndex,
+      target: null,
+      turnPerTick: 0,
+      crescent: shape,
+      cut: new Set<Creature>(),
+      hits: 0,
+      heavy: heavy.id,
+      full,
+    });
+    const event: Extract<GameEvent, { k: 'shot' }> = {
+      k: 'shot',
+      id,
+      by: player.id,
+      x: round2(state.x),
+      z: round2(state.z),
+      yaw: round2(state.yaw),
+      speed: shape.speed,
+      range: shape.range,
+      style: player.styleIndex,
+      form: heavy.kind,
+      width: shape.width,
+      hv: heavy.id,
+    };
+    if (full) event.f = 1;
+    this.emit(event, state.x, state.z, player.id);
+  }
+
+  /**
+   * How far a beam reaches along a facing before the first wall, up to length, cut short at the mist while it
+   * stands. One straight check covers the open case; only a blocked line is walked in small steps.
+   */
+  private beamReach(x: number, z: number, dirX: number, dirZ: number, length: number): number {
+    let clear = length;
+    if (segmentBlocked(x, z, x + dirX * length, z + dirZ * length)) {
+      clear = 0;
+      while (clear < length) {
+        const next = Math.min(length, clear + HEAVY_WALL_STEP);
+        if (segmentBlocked(x + dirX * clear, z + dirZ * clear, x + dirX * next, z + dirZ * next)) break;
+        clear = next;
+      }
+    }
+    const mist = this.crossesMist(x, z, x + dirX * clear, z + dirZ * clear);
+    if (mist >= 0) clear *= mist;
+    return clear;
+  }
+
+  /** Binary Lance: an instant line from the attacker, as long as its clear reach, hitting nearest first. */
+  private heavyBeam(
+    player: WorldPlayer,
+    heavy: BeamHeavy,
+    share: number,
+    damage: number,
+    power: number,
+    full: boolean,
+    clear: number,
+  ): void {
+    const { state } = player;
+    const dirX = Math.sin(state.yaw);
+    const dirZ = Math.cos(state.yaw);
+    const halfWidth = charged(heavy.width, heavy.chargedWidth, share) / 2;
+    const max = chargedCount(heavy.maxTargets, heavy.chargedMaxTargets, share);
+    const targets = this.scratch;
+    const distances = this.scratchDistance;
+    targets.length = 0;
+    distances.clear();
+    for (const creature of this.field.creatures) {
+      if (!creature.alive || this.field.untouchable(creature)) continue;
+      const toX = creature.x - state.x;
+      const toZ = creature.z - state.z;
+      const { radius } = creature.kind;
+      const along = toX * dirX + toZ * dirZ;
+      if (along < -radius || along > clear + radius) continue;
+      if (Math.abs(toX * dirZ - toZ * dirX) > halfWidth + radius) continue;
+      targets.push(creature);
+      distances.set(creature, along);
+    }
+    targets.sort((a, b) => distances.get(a)! - distances.get(b)!);
+    let hits = 0;
+    for (const creature of targets) {
+      if (hits >= max) break;
+      // From the point of the beam nearest it, so its edge can't reach round a wall the middle of it missed.
+      const along = Math.max(0, Math.min(clear, distances.get(creature)!));
+      if (segmentBlocked(state.x + dirX * along, state.z + dirZ * along, creature.x, creature.z)) continue;
+      this.hitCreature(creature, player, damage, power, player.styleIndex, heavy.id, full);
+      hits += 1;
+    }
+  }
+
+  /**
+   * Bit Swarm: a fan of homing bolts shared out among the creatures in front, the locked one first, then nearest.
+   * With nothing to home on they fly straight out in the fan. At most chargedBolts (7) projectiles.
+   */
+  private heavyVolley(player: WorldPlayer, heavy: VolleyHeavy, share: number, damage: number, power: number, full: boolean): void {
+    const { state, aimCreature } = player;
+    const { shot } = heavy;
+    const homing = shot.homing;
+    const bolts = Math.max(1, Math.min(heavy.chargedBolts, chargedCount(heavy.bolts, heavy.chargedBolts, share)));
+    const targets = this.scratch;
+    const distances = this.scratchDistance;
+    targets.length = 0;
+    distances.clear();
+    if (homing) {
+      const sin = Math.sin(state.yaw);
+      const cos = Math.cos(state.yaw);
+      const edge = Math.cos((homing.coneDegrees * Math.PI) / 360);
+      for (const creature of this.field.creatures) {
+        if (!creature.alive || this.field.untouchable(creature)) continue;
+        const dx = creature.x - state.x;
+        const dz = creature.z - state.z;
+        const squared = dx * dx + dz * dz;
+        const reach = homing.acquireRange + creature.kind.radius;
+        if (squared > reach * reach) continue;
+        if (squared > 0.01 && (dx * sin + dz * cos) / Math.sqrt(squared) < edge) continue;
+        if (segmentBlocked(state.x, state.z, creature.x, creature.z)) continue;
+        targets.push(creature);
+        // The browser's lock is only a preference among creatures that already qualify: it goes first.
+        distances.set(creature, aimCreature !== 0 && creature.id === aimCreature ? -1 : squared);
+      }
+      targets.sort((a, b) => distances.get(a)! - distances.get(b)!);
+    }
+    const count = targets.length;
+    const spread = (heavy.spreadDegrees * Math.PI) / 180;
+    const turn = homing ? (homing.turnDegreesPerSecond * Math.PI) / 180 : 0;
+    for (let index = 0; index < bolts; index += 1) {
+      const yaw = state.yaw + (index - (bolts - 1) / 2) * spread;
+      const target = count > 0 ? targets[index % count] : null;
+      const id = this.nextProjectileId++;
+      this.projectiles.push({
+        id,
+        owner: player,
+        x: state.x,
+        z: state.z,
+        dirX: Math.sin(yaw),
+        dirZ: Math.cos(yaw),
+        remaining: shot.range,
+        shape: shot,
+        damage,
+        stagger: power,
+        styleIndex: player.styleIndex,
+        target,
+        turnPerTick: turn * TICK_DT,
+        crescent: null,
+        cut: null,
+        hits: 0,
+        heavy: heavy.id,
+        full,
+      });
+      const event: Extract<GameEvent, { k: 'shot' }> = {
+        k: 'shot',
+        id,
+        by: player.id,
+        x: round2(state.x),
+        z: round2(state.z),
+        yaw: round2(yaw),
+        speed: shot.speed,
+        range: shot.range,
+        style: player.styleIndex,
+        form: 'homing',
+        target: target?.id ?? 0,
+        turn: Math.round(turn * 1000) / 1000,
+        hv: heavy.id,
+      };
+      if (full) event.f = 1;
+      this.emit(event, state.x, state.z, player.id);
+    }
   }
 
   private castMeteor(player: WorldPlayer, shape: MeteorShape): void {
@@ -887,7 +1392,7 @@ export class World {
     let best: Creature | null = null;
     let bestSquared = Infinity;
     for (const creature of this.field.creatures) {
-      if (!creature.alive) continue;
+      if (!creature.alive || this.field.untouchable(creature)) continue;
       const dx = creature.x - state.x;
       const dz = creature.z - state.z;
       const squared = dx * dx + dz * dz;
@@ -937,7 +1442,7 @@ export class World {
     targets.length = 0;
     distances.clear();
     for (const creature of this.field.creatures) {
-      if (!creature.alive) continue;
+      if (!creature.alive || this.field.untouchable(creature)) continue;
       const dx = creature.x - meteor.x;
       const dz = creature.z - meteor.z;
       const squared = dx * dx + dz * dz;
@@ -971,7 +1476,7 @@ export class World {
   private moveProjectile(shot: Projectile): boolean {
     if (shot.crescent) return this.moveCrescent(shot, shot.crescent);
     if (shot.target) {
-      if (shot.target.alive) {
+      if (shot.target.alive && !this.field.untouchable(shot.target)) {
         const toX = shot.target.x - shot.x;
         const toZ = shot.target.z - shot.z;
         steerToward(shot.dirX, shot.dirZ, toX, toZ, shot.turnPerTick, this.steered);
@@ -985,7 +1490,7 @@ export class World {
     let reach = travel;
     let struck: Creature | null = null;
     for (const creature of this.field.creatures) {
-      if (!creature.alive) continue;
+      if (!creature.alive || this.field.untouchable(creature)) continue;
       const toX = creature.x - shot.x;
       const toZ = creature.z - shot.z;
       const along = Math.max(0, Math.min(reach, toX * shot.dirX + toZ * shot.dirZ));
@@ -1002,6 +1507,14 @@ export class World {
     if (segmentBlocked(shot.x, shot.z, endX, endZ)) {
       this.stopAtWall(shot, reach);
       this.finishShot(shot, null, true);
+      return true;
+    }
+    // The mist swallows anything shot through it while the boss lives (R14).
+    const mist = this.crossesMist(shot.x, shot.z, endX, endZ);
+    if (mist >= 0) {
+      shot.x += shot.dirX * reach * mist;
+      shot.z += shot.dirZ * reach * mist;
+      this.finishShot(shot, null, false);
       return true;
     }
     shot.x = endX;
@@ -1022,7 +1535,10 @@ export class World {
   private moveCrescent(shot: Projectile, shape: CrescentShape): boolean {
     const startX = shot.x;
     const startZ = shot.z;
-    const travel = Math.min(shape.speed * TICK_DT, shot.remaining);
+    let travel = Math.min(shape.speed * TICK_DT, shot.remaining);
+    // The mist swallows it while the boss lives (R14): it cuts what it reaches on this side, then ends.
+    const mist = this.crossesMist(startX, startZ, startX + shot.dirX * travel, startZ + shot.dirZ * travel);
+    if (mist >= 0) travel *= mist;
     const blocked = segmentBlocked(startX, startZ, startX + shot.dirX * travel, startZ + shot.dirZ * travel);
     if (blocked) {
       this.stopAtWall(shot, travel);
@@ -1038,7 +1554,7 @@ export class World {
     targets.length = 0;
     distances.clear();
     for (const creature of this.field.creatures) {
-      if (!creature.alive || shot.cut?.has(creature)) continue;
+      if (!creature.alive || shot.cut?.has(creature) || this.field.untouchable(creature)) continue;
       const toX = creature.x - startX;
       const toZ = creature.z - startZ;
       const { radius } = creature.kind;
@@ -1057,11 +1573,15 @@ export class World {
       if (segmentBlocked(startX + shot.dirX * along, startZ + shot.dirZ * along, creature.x, creature.z)) continue;
       shot.cut?.add(creature);
       shot.hits += 1;
-      this.hitCreature(creature, shot.owner, shot.damage, shot.stagger, shot.styleIndex);
+      this.hitCreature(creature, shot.owner, shot.damage, shot.stagger, shot.styleIndex, shot.heavy, shot.full);
     }
 
     if (blocked || shot.hits >= shape.maxTargets) {
       this.finishShot(shot, null, true);
+      return true;
+    }
+    if (mist >= 0) {
+      this.finishShot(shot, null, false);
       return true;
     }
     if (shot.remaining <= 1e-6) {
@@ -1089,7 +1609,7 @@ export class World {
     const { owner, shape } = shot;
     let hits = 0;
     if (struck) {
-      this.hitCreature(struck, owner, shot.damage, shot.stagger, shot.styleIndex);
+      this.hitCreature(struck, owner, shot.damage, shot.stagger, shot.styleIndex, shot.heavy, shot.full);
       hits += 1;
     }
     if (hit && shape.splash > 0) {
@@ -1098,7 +1618,7 @@ export class World {
       targets.length = 0;
       distances.clear();
       for (const creature of this.field.creatures) {
-        if (!creature.alive || creature === struck) continue;
+        if (!creature.alive || creature === struck || this.field.untouchable(creature)) continue;
         const dx = creature.x - shot.x;
         const dz = creature.z - shot.z;
         const squared = dx * dx + dz * dz;
@@ -1111,7 +1631,7 @@ export class World {
       for (const creature of targets) {
         if (hits >= shape.maxTargets) break;
         if (segmentBlocked(shot.x, shot.z, creature.x, creature.z)) continue;
-        this.hitCreature(creature, owner, shot.damage, shot.stagger, shot.styleIndex);
+        this.hitCreature(creature, owner, shot.damage, shot.stagger, shot.styleIndex, shot.heavy, shot.full);
         hits += 1;
       }
     }
@@ -1131,38 +1651,138 @@ export class World {
     );
   }
 
-  private launchBossShot(boss: Creature, x: number, z: number, yaw: number): void {
-    const { speed, range, radius } = BOSS_MOVES.fireballs;
+  /**
+   * Launches one boss projectile with its form's numbers, damage already scaled for the fight. Skipped when
+   * MAX_BOSS_SHOTS are already flying, so a crowd can't flood the arena (or the network) with them.
+   */
+  private launchBossShot(boss: Creature, x: number, z: number, yaw: number, form: BossShotFormId, target: WorldPlayer | null): void {
+    if (this.bossShots.length >= MAX_BOSS_SHOTS) return;
+    const scale = bossDamageScale(boss.boss?.fighters ?? 1);
+    const fork = BOSS_MOVES.forkBomb;
+    let speed: number = BOSS_MOVES.fireballs.speed;
+    let range: number = BOSS_MOVES.fireballs.range;
+    let radius: number = BOSS_MOVES.fireballs.radius;
+    let damage: number = BOSS_MOVES.fireballs.damage;
+    let move: BossMoveId = BossMove.Fireballs;
+    let turn = 0;
+    let forkAt = Infinity;
+    if (form === BossShotForm.ForkOrb) {
+      speed = fork.orbSpeed;
+      range = fork.orbRange;
+      radius = fork.orbRadius;
+      damage = fork.damage;
+      move = BossMove.ForkBomb;
+      turn = target ? (fork.orbTurnDegreesPerSecond * Math.PI) / 180 : 0;
+      forkAt = fork.forkAfterSeconds;
+    } else if (form === BossShotForm.ForkShard) {
+      speed = fork.shardSpeed;
+      range = fork.shardRange;
+      radius = fork.shardRadius;
+      damage = fork.shardDamage;
+      move = BossMove.ForkBomb;
+    }
     // The same id counter as players' shots, so the browser never mixes two up.
     const id = this.nextProjectileId++;
-    this.bossShots.push({ id, boss, x, z, dirX: Math.sin(yaw), dirZ: Math.cos(yaw), remaining: range });
-    this.emit(
-      { k: 'bossShot', id, c: boss.id, x: round2(x), z: round2(z), yaw: round2(yaw), speed, range, r: radius },
+    this.bossShots.push({
+      id,
+      boss,
+      form,
       x,
       z,
-      0,
-    );
+      dirX: Math.sin(yaw),
+      dirZ: Math.cos(yaw),
+      speed,
+      remaining: range,
+      radius,
+      damage: Math.round(damage * scale),
+      move,
+      target: turn > 0 ? target : null,
+      turnPerTick: turn * TICK_DT,
+      age: 0,
+      forkAt,
+    });
+    const event: Extract<GameEvent, { k: 'bossShot' }> = {
+      k: 'bossShot',
+      id,
+      c: boss.id,
+      x: round2(x),
+      z: round2(z),
+      yaw: round2(yaw),
+      speed,
+      range,
+      r: radius,
+    };
+    if (form !== BossShotForm.Fire) event.f = form;
+    if (turn > 0 && target) {
+      event.tg = target.id;
+      event.tr = Math.round(turn * 1000) / 1000;
+    }
+    this.emit(event, x, z, 0);
+  }
+
+  /** Ends every projectile this boss has in the air, as fizzles, when its fight ends or it falls. */
+  private clearBossShots(boss: Creature): void {
+    for (let index = this.bossShots.length - 1; index >= 0; index -= 1) {
+      const shot = this.bossShots[index];
+      if (shot.boss !== boss) continue;
+      this.endBossShot(shot, 0, 0);
+      this.bossShots[index] = this.bossShots[this.bossShots.length - 1];
+      this.bossShots.pop();
+    }
+  }
+
+  private endBossShot(shot: BossShot, hit: 0 | 1, victim: number, fork = false): void {
+    const event: Extract<GameEvent, { k: 'bossShotEnd' }> = {
+      k: 'bossShotEnd',
+      id: shot.id,
+      x: round2(shot.x),
+      z: round2(shot.z),
+      hit,
+      v: victim,
+    };
+    if (fork) event.fk = 1;
+    this.emit(event, shot.x, shot.z, hit === 1 ? victim : 0);
   }
 
   private moveBossShots(): void {
     for (let index = this.bossShots.length - 1; index >= 0; index -= 1) {
-      if (this.moveBossShot(this.bossShots[index])) {
-        this.bossShots[index] = this.bossShots[this.bossShots.length - 1];
-        this.bossShots.pop();
-      }
+      const shot = this.bossShots[index];
+      const outcome = this.moveBossShot(shot);
+      if (outcome === 0) continue;
+      this.bossShots[index] = this.bossShots[this.bossShots.length - 1];
+      this.bossShots.pop();
+      // Its shards go on the end, which this backward loop has already passed: they first move next tick.
+      if (outcome === 2) this.forkShot(shot);
     }
   }
 
-  /** One tick of a boss fireball. It burns the first player it touches; a roll's safe frames let it pass. */
-  private moveBossShot(shot: BossShot): boolean {
-    const { speed, radius, damage } = BOSS_MOVES.fireballs;
-    const travel = Math.min(speed * TICK_DT, shot.remaining);
-    const limit = radius + PLAYER_RADIUS;
+  /**
+   * One tick of a boss projectile. It burns the first fighter it touches; a roll's safe frames let it pass. A fork
+   * orb homes on its fighter and splits in two after forkAfterSeconds. Walls and the arena's edge end them all.
+   */
+  private moveBossShot(shot: BossShot): 0 | 1 | 2 {
+    shot.age += TICK_DT;
+    if (shot.age >= shot.forkAt - 1e-6) return 2;
+    if (shot.target) {
+      if (this.arena.isFighter(shot.target)) {
+        const { state } = shot.target;
+        steerToward(shot.dirX, shot.dirZ, state.x - shot.x, state.z - shot.z, shot.turnPerTick, this.steered);
+        shot.dirX = this.steered.x;
+        shot.dirZ = this.steered.z;
+      } else {
+        // Its quarry died or left: it flies straight from here.
+        shot.target = null;
+      }
+    }
+    const travel = Math.min(shot.speed * TICK_DT, shot.remaining);
+    const limit = shot.radius + PLAYER_RADIUS;
     let reach = travel;
     let struck: WorldPlayer | null = null;
-    for (const player of this.players) {
+    // Only fighters (R13): nobody outside the arena can be hit through the gate.
+    for (const target of this.arena.fighters) {
+      const player = target as WorldPlayer;
       const { state } = player;
-      if (state.deadTime > 0 || isInvulnerable(state, player.derived)) continue;
+      if (player.gone || state.deadTime > 0 || isInvulnerable(state, player.derived)) continue;
       const toX = state.x - shot.x;
       const toZ = state.z - shot.z;
       const along = Math.max(0, Math.min(travel, toX * shot.dirX + toZ * shot.dirZ));
@@ -1176,32 +1796,50 @@ export class World {
     const endZ = shot.z + shot.dirZ * reach;
     if (segmentBlocked(shot.x, shot.z, endX, endZ)) {
       this.stopAtWall(shot, reach);
-      this.emit({ k: 'bossShotEnd', id: shot.id, x: round2(shot.x), z: round2(shot.z), hit: 0, v: 0 }, shot.x, shot.z, 0);
-      return true;
+      this.endBossShot(shot, 0, 0);
+      return 1;
     }
     shot.x = endX;
     shot.z = endZ;
     shot.remaining -= reach;
     if (struck) {
-      this.emit(
-        { k: 'bossShotEnd', id: shot.id, x: round2(shot.x), z: round2(shot.z), hit: 1, v: struck.id },
-        shot.x,
-        shot.z,
-        struck.id,
-      );
+      this.endBossShot(shot, 1, struck.id);
       // Knocked along the way it was flying.
-      this.hurt(shot.boss, struck, damage, shot.x - shot.dirX, shot.z - shot.dirZ, BossMove.Fireballs);
-      return true;
+      this.hurt(shot.boss, struck, shot.damage, shot.x - shot.dirX, shot.z - shot.dirZ, shot.move);
+      return 1;
     }
-    if (shot.remaining <= 1e-6) {
-      this.emit({ k: 'bossShotEnd', id: shot.id, x: round2(shot.x), z: round2(shot.z), hit: 0, v: 0 }, shot.x, shot.z, 0);
-      return true;
+    if (shot.remaining <= 1e-6 || !isInsideArena(shot.x, shot.z)) {
+      this.endBossShot(shot, 0, 0);
+      return 1;
     }
-    return false;
+    return 0;
   }
 
-  private hitCreature(creature: Creature, attacker: WorldPlayer, damage: number, power: number, styleIndex: number): void {
-    const { kind } = creature;
+  /** A fork orb splits: it ends (fk 1), and two fast shards fly on from where it was, either side of its heading. */
+  private forkShot(shot: BossShot): void {
+    this.endBossShot(shot, 0, 0, true);
+    const heading = Math.atan2(shot.dirX, shot.dirZ);
+    const spread = (BOSS_MOVES.forkBomb.forkSpreadDegrees * Math.PI) / 180;
+    this.launchBossShot(shot.boss, shot.x, shot.z, heading - spread, BossShotForm.ForkShard, null);
+    this.launchBossShot(shot.boss, shot.x, shot.z, heading + spread, BossShotForm.ForkShard, null);
+  }
+
+  /**
+   * One player's blow on one creature. heavy is the HeavyId when a heavy attack dealt it (-1 otherwise) and full
+   * says that heavy was fully charged: the 'hit' event carries them (hv, fc) only when set, so an ordinary hit's
+   * event is exactly what it always was.
+   */
+  private hitCreature(
+    creature: Creature,
+    attacker: WorldPlayer,
+    damage: number,
+    power: number,
+    styleIndex: number,
+    heavy = -1,
+    full = false,
+  ): void {
+    // Only someone in the fight can hurt the boss (R14), and nothing touches it in the sky.
+    if (creature.boss && (!this.arena.isFighter(attacker) || this.field.untouchable(creature))) return;
     const healthBefore = creature.health;
     creature.health = Math.max(0, creature.health - damage);
     creature.hitters.set(attacker, this.time);
@@ -1215,26 +1853,27 @@ export class World {
     if (this.time - creature.lastPoiseHit > POISE_RESET_SECONDS) creature.poise = 0;
     creature.lastPoiseHit = this.time;
     creature.poise += power;
-    const poiseBroke = !stunned && !stanceBroke && creature.health > 0 && creature.poise >= kind.poise;
+    const poiseBroke =
+      !stunned && !stanceBroke && creature.health > 0 && creature.poise >= creature.poiseMax && this.field.poiseCanBreak(creature);
     if (poiseBroke || stanceBroke) creature.poise = 0;
 
     const killed = creature.health <= 0;
-    this.emit(
-      {
-        k: 'hit',
-        by: attacker.id,
-        c: creature.id,
-        x: round2(creature.x),
-        z: round2(creature.z),
-        dmg: damage,
-        style: styleIndex,
-        kill: killed ? 1 : 0,
-        stagger: poiseBroke ? 1 : 0,
-      },
-      creature.x,
-      creature.z,
-      attacker.id,
-    );
+    const event: Extract<GameEvent, { k: 'hit' }> = {
+      k: 'hit',
+      by: attacker.id,
+      c: creature.id,
+      x: round2(creature.x),
+      z: round2(creature.z),
+      dmg: damage,
+      style: styleIndex,
+      kill: killed ? 1 : 0,
+      stagger: poiseBroke ? 1 : 0,
+    };
+    if (heavy >= 0) {
+      event.hv = heavy;
+      if (full) event.fc = 1;
+    }
+    this.emit(event, creature.x, creature.z, attacker.id);
     if (killed) {
       this.field.onDeath(creature);
       this.reward(creature);
@@ -1245,14 +1884,26 @@ export class World {
     }
   }
 
-  /** Loot is personal: everyone who helped recently gets a full roll of their own. */
+  /**
+   * Loot is personal: everyone who helped recently gets a full roll of their own. For the boss that is everyone
+   * in the fight plus everyone who hit it in the last minute, each once (R7), and its grace lights for them.
+   */
   private reward(creature: Creature): void {
     const { kind } = creature;
     const isBoss = creature.boss !== null;
     const window = isBoss ? BOSS_LOOT_WINDOW_SECONDS : LOOT_WINDOW_SECONDS;
+    const earners: WorldPlayer[] = [];
+    if (isBoss) {
+      for (const target of this.arena.fighters) {
+        if (this.arena.isFighter(target)) earners.push(target as WorldPlayer);
+      }
+    }
     for (const [target, hitAt] of creature.hitters) {
       const player = target as WorldPlayer;
-      if (player.gone || this.time - hitAt > window) continue;
+      if (player.gone || this.time - hitAt > window || earners.includes(player)) continue;
+      earners.push(player);
+    }
+    for (const player of earners) {
       // Wolves, bulls and bosses count as enemies, the rest as animals. The leaderboard adds the two together.
       const isEnemy = isHostile(kind);
       if (isEnemy) player.enemies += 1;
@@ -1277,7 +1928,10 @@ export class World {
       player.selfChanged = true;
       if (player.enemies >= FIRST_BLOOD_KILLS) this.grant(player, 'first_blood');
       if (player.animals >= BEAST_HUNTER_KILLS) this.grant(player, 'beast_hunter');
-      if (isBoss) this.grant(player, BOSS_ACHIEVEMENT);
+      if (isBoss) {
+        this.grant(player, BOSS_ACHIEVEMENT);
+        if (this.bossGrace && !player.graces.has(this.bossGrace.id)) this.discover(player, this.bossGrace);
+      }
     }
     creature.hitters.clear();
   }
@@ -1296,8 +1950,12 @@ export class World {
 
   /* Binary Graces. */
 
-  /** Takes a player's word for nothing: every action below reads only the server's own state. */
+  /**
+   * Takes a player's word for nothing: every action below reads only the server's own state. Each player has a
+   * small token bucket, so a flood of messages is dropped here before it can cost anything (SPEC2.md 11b).
+   */
   handleAction(player: WorldPlayer, action: PlayerAction): void {
+    if (!this.takeActionToken(player, action.t === 'aim' ? AIM_ACTION_COST : 1)) return;
     if (action.t === 'aim') {
       player.aimCreature = action.c;
       return;
@@ -1308,15 +1966,35 @@ export class World {
     else this.tryTravel(player, action.grace);
   }
 
+  /** Refills ACTION_TOKENS a second of world time, up to ACTION_TOKENS, and spends cost. False when there's not enough. */
+  private takeActionToken(player: WorldPlayer, cost: number): boolean {
+    const elapsed = this.time - player.actionTokensAt;
+    if (elapsed > 0) player.actionTokens = Math.min(ACTION_TOKENS, player.actionTokens + elapsed * ACTION_TOKENS);
+    player.actionTokensAt = this.time;
+    if (player.actionTokens < cost - 1e-9) return false;
+    player.actionTokens -= cost;
+    return true;
+  }
+
   private refuse(player: WorldPlayer, reason: RefusalReason): void {
     this.hooks.send(player, { t: 'refused', reason });
+  }
+
+  /** 'too_soon', at most once a second, so holding a button down doesn't turn into a stream of messages. */
+  private refuseTooSoon(player: WorldPlayer): void {
+    if (this.time < player.noticeAt) return;
+    player.noticeAt = this.time + NOTICE_SECONDS;
+    this.refuse(player, 'too_soon');
   }
 
   private discoverNearby(player: WorldPlayer): void {
     const { state } = player;
     if (state.deadTime > 0) return;
+    const bossUp = this.arena.bossAlive;
     for (const grace of this.config.graces) {
       if (player.graces.has(grace.id)) continue;
+      // The boss's grace is lit by beating it, or by walking up to it while it's down (R12).
+      if (bossUp && isBossGrace(grace)) continue;
       const dx = grace.x - state.x;
       const dz = grace.z - state.z;
       if (dx * dx + dz * dz <= GRACE_DISCOVER_RADIUS * GRACE_DISCOVER_RADIUS) this.discover(player, grace);
@@ -1337,7 +2015,13 @@ export class World {
     if (state.resting > 0 || this.isBusy(player)) return;
     const grace = this.graceInReach(state);
     if (!grace) return;
-    if (this.field.huntersNear(state.x, state.z, REST_DANGER_RADIUS)) {
+    // Sitting down writes a save, so rest, stand, rest can't be repeated faster than this.
+    if (this.time < player.restReadyAt) {
+      this.refuseTooSoon(player);
+      return;
+    }
+    // Nobody rests in the arena while the boss lives (R12).
+    if ((isBossGrace(grace) && this.arena.bossAlive) || this.field.huntersNear(state.x, state.z, REST_DANGER_RADIUS)) {
       this.refuse(player, 'enemies_near');
       return;
     }
@@ -1396,6 +2080,9 @@ export class World {
     state.magic = derived.maxMagic;
     state.potions = Math.max(state.potions, STARTING_POTIONS);
     state.regenDelay = 0;
+    player.restReadyAt = this.time + REST_COOLDOWN_SECONDS;
+    // Only a real change is written: sitting at the same grace again costs the database nothing.
+    if (player.respawnGrace === grace.id) return;
     player.respawnGrace = grace.id;
     // Coming back here is a comfort, not a promise: losing this write only means the old spot next login.
     void this.hooks.saveRespawn(player, grace).catch(() => undefined);
@@ -1477,15 +2164,36 @@ export class World {
     this.hooks.send(player, { t: 'upgraded', stat });
   }
 
+  /**
+   * Travel from the map, from anywhere (SPEC2.md 7.3). Never during a boss fight, never mid-action, at most once
+   * every TRAVEL_COOLDOWN_SECONDS, and only to a grace this save has lit. Everything is the server's own state.
+   */
   private tryTravel(player: WorldPlayer, id: number): void {
-    const here = this.restingGrace(player);
-    if (!here) return;
+    const { state } = player;
+    if (this.arena.isFighter(player)) {
+      this.refuse(player, 'in_fight');
+      return;
+    }
+    if (travelBlock(state) === 'busy') {
+      this.refuse(player, 'busy');
+      return;
+    }
+    if (this.time < player.travelReadyAt) {
+      this.refuseTooSoon(player);
+      return;
+    }
     const grace = findGrace(this.config.graces, id);
     if (!grace || !player.graces.has(grace.id)) {
       this.refuse(player, 'not_discovered');
       return;
     }
-    if (grace === here) return;
+    if (state.resting === grace.id) return;
+    player.travelReadyAt = this.time + TRAVEL_COOLDOWN_SECONDS;
+    // Not a fighter (checked above), so the boss's grace while it lives puts them into the fight just inside the gate.
+    if (isBossGrace(grace) && this.arena.bossAlive) {
+      this.travelIntoFight(player);
+      return;
+    }
     // Hunters nearby would make the seat a trap, so it's the same check as sitting down.
     if (this.field.huntersNear(grace.x, grace.z, REST_DANGER_RADIUS)) {
       this.refuse(player, 'enemies_near');
@@ -1496,8 +2204,46 @@ export class World {
       this.refuse(player, 'grace_full');
       return;
     }
+    // Stood up from wherever they were, and nothing they had going comes along.
+    state.resting = 0;
+    this.clearActions(state);
     this.sitAt(player, grace, seat);
-    const { state } = player;
+    this.emit({ k: 'respawn', v: player.id }, state.x, state.z, player.id);
+  }
+
+  /** Nothing under way survives a travel. travelBlock already refused anyone busy; this keeps snapshots clean. */
+  private clearActions(state: SimState): void {
+    state.attackTime = 0;
+    state.heavy = HEAVY_NONE;
+    state.charge = 0;
+    state.pullTime = 0;
+    state.staggerTime = 0;
+    state.knockX = 0;
+    state.knockZ = 0;
+    state.moving = 0;
+  }
+
+  /**
+   * Travel to the boss's grace while the boss lives (R11): no seat, but just inside the gate, standing and refilled
+   * as if they had rested, and in the fight from the next tick. Where they come back after dying doesn't change.
+   */
+  private travelIntoFight(player: WorldPlayer): void {
+    const { state, derived } = player;
+    const spot = arenaArrival(this.random(), this.gateSpot);
+    state.x = spot.x;
+    state.z = spot.z;
+    state.yaw = spot.yaw;
+    collide(state, PLAYER_RADIUS);
+    state.resting = 0;
+    state.moving = 0;
+    state.health = derived.maxHealth;
+    state.stamina = derived.maxStamina;
+    state.magic = derived.maxMagic;
+    state.potions = Math.max(state.potions, STARTING_POTIONS);
+    state.regenDelay = 0;
+    this.clearActions(state);
+    // The mist is up, and they are on its inside, so the sim knows before the next arena pass.
+    state.arena |= ARENA_FOG;
     this.emit({ k: 'respawn', v: player.id }, state.x, state.z, player.id);
   }
 
@@ -1547,15 +2293,24 @@ export class World {
     const list = this.players.map((player) => packSnapshot(player.id, player.state));
     this.snapshotList = JSON.stringify(list);
     this.bossBar = '';
-    for (const boss of this.field.bosses) {
-      if (!boss.alive || !boss.boss?.engaged) continue;
-      const { stance, stunned } = boss.boss;
-      const stunLeft = packStunLeft(stunned ? boss.timer : 0);
-      this.bossBar = `,"b":[${boss.id},${boss.kindIndex},${Math.ceil(boss.health)},${boss.kind.health},${packStance(stance)},${stunLeft}]`;
-      // Measured from its arena's centre, where it lives, so the bar doesn't flicker as it moves.
-      this.bossBarX = boss.camp.x;
-      this.bossBarZ = boss.camp.z;
-      break;
+    this.bossTimer = '';
+    const boss = this.arena.boss;
+    if (boss?.boss) {
+      if (boss.alive) {
+        const { stance, stanceMax, stunned, phase, cratered, craterX, craterZ } = boss.boss;
+        const stunLeft = packStunLeft(stunned ? boss.timer : 0);
+        // Where the awakening crashed down (indexes 8 and 9), so someone joining later still sees the crater.
+        const crater = cratered ? `,${round2(craterX)},${round2(craterZ)}` : '';
+        // R16: only fighters get it, so it's built once here and added per player below.
+        this.bossBar =
+          `,"b":[${boss.id},${boss.kindIndex},${Math.ceil(boss.health)},${Math.ceil(boss.maxHealth)},` +
+          `${packStance(stance, stanceMax)},${stunLeft},${this.arena.count},${phase}${crater}]`;
+      } else {
+        // R8: how long until it comes back, for anyone near its arena.
+        this.bossTimer = `,"r":${this.arena.secondsUntilBack()}`;
+        this.bossTimerX = boss.camp.x;
+        this.bossTimerZ = boss.camp.z;
+      }
     }
   }
 
@@ -1577,10 +2332,12 @@ export class World {
     let text = `{"t":"s","a":${player.lastSeq},"p":${this.snapshotList},"c":[${this.nearbyCreatures(state)}]`;
     const events = this.eventsFor(player);
     if (events.length > 0) text += `,"e":[${events.join(',')}]`;
-    if (this.bossBar !== '') {
-      const dx = state.x - this.bossBarX;
-      const dz = state.z - this.bossBarZ;
-      if (dx * dx + dz * dz <= BOSS_BAR_RANGE * BOSS_BAR_RANGE) text += this.bossBar;
+    if (this.bossBar !== '' && this.arena.isFighter(player)) text += this.bossBar;
+    if (this.bossTimer !== '') {
+      const dx = state.x - this.bossTimerX;
+      const dz = state.z - this.bossTimerZ;
+      const range = BOSS_FIGHT.timerRange;
+      if (dx * dx + dz * dz <= range * range) text += this.bossTimer;
     }
     return `${text}}`;
   }
@@ -1589,7 +2346,7 @@ export class World {
     if (c.packedAt !== this.snapshotStamp) {
       c.packedAt = this.snapshotStamp;
       // The health bar shows at least 1% for anything that's still alive.
-      const percent = c.alive ? Math.max(1, Math.ceil((c.health / c.kind.health) * 100)) : 0;
+      const percent = c.alive ? Math.max(1, Math.min(100, Math.ceil((c.health / c.maxHealth) * 100))) : 0;
       c.packed = `[${c.id},${c.kindIndex},${round2(c.x)},${round2(c.z)},${round2(c.yaw)},${c.visual},${percent}]`;
     }
     return c.packed;

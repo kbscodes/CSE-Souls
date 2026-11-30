@@ -8,10 +8,12 @@ import { Icon } from '../components/Icon';
 import { ControlsList, HudPreview } from '../components/Hud';
 import { Divider, Panel, Reveal, SectionHeading } from '../components/Ornaments';
 import { HeroScene } from '../scene/HeroScene';
+import { ditherTo15Bit } from '../scene/psx';
 import { Vignette, type VignetteKind } from '../scene/Vignette';
 import { timeOfDayName, worldPhase } from '../scene/worldClock';
 import { useSession } from '../session';
 import { PadHints, type PadHint } from '../ui/PadHints';
+import '../styles/map-demo.css';
 
 const HINTS: PadHint[] = [
   { button: 'dpad', label: 'Move' },
@@ -33,53 +35,198 @@ const CLASS_ICONS: Record<ClassId, string> = {
   ranger: 'bow-arrow',
 };
 
+/** The demo's four places, south to north along the one road. The pictures are the closest of the site's paintings. */
 const AREAS: Array<{ kind: VignetteKind; name: string; text: string; art: string }> = [
   {
-    kind: 'village',
-    name: 'Forsaken Village',
-    text: 'The starting area. Learn to fight against weak undead in the ruins.',
-    art: 'land-village',
+    kind: 'throne',
+    name: "Wanderer's Hearth",
+    text: 'Every journey starts here: a ring of old columns round a Binary Grace, at the edge of the woods.',
+    art: 'land-throne',
   },
   {
     kind: 'forest',
-    name: 'Cursed Forest',
-    text: 'Hunt deer and wolves to earn XP and level up.',
+    name: 'Whispering Woods',
+    text: 'A lantern-lit road through dark woods, with clearings full of dead servers, carved obelisks and hungry wolves.',
     art: 'land-forest',
   },
   {
-    kind: 'graveyard',
-    name: 'Sunken Graveyard',
-    text: 'Skeleton archers attack from a distance, so keep moving.',
-    art: 'land-graveyard',
-  },
-  {
     kind: 'citadel',
-    name: 'Fallen Citadel',
-    text: 'Armored knights guard the best loot in the game.',
+    name: 'Mistgate',
+    text: 'The road ends at a wall of golden mist. Step through, and there is no way back but victory.',
     art: 'land-citadel',
   },
   {
-    kind: 'throne',
-    name: 'Throne of Ash',
-    text: 'The boss arena. Everyone who gets here fights together.',
-    art: 'land-throne',
+    kind: 'graveyard',
+    name: "Hartlof's Arena",
+    text: 'Hartlof The Bull, Professor of the Binary Arts, waits inside. Bring friends: the more of you, the harder it fights.',
+    art: 'land-graveyard',
   },
 ];
 
 const ATTACKS = [
-  ['Cleave', 'A wide sword swing that hits everyone up close.'],
-  ['Ground Rupture', 'A shockwave spreads across the floor. Get out of the way.'],
-  ['Ashen Charge', 'It picks one player and rushes straight at them.'],
+  ['Gravity Well', 'It drags everyone in close, then the ground bursts. Sprint out of the pull.'],
+  ['Binary Rain', 'Glowing digits fall on every fighter. Keep moving and they miss.'],
+  ['Stack Overflow', 'Late in the fight it leaps into the sky and crashes down on one player.'],
 ];
 
 const FEATURES = [
   ['Binary Dust', 'Kill enemies and animals to collect Binary Dust, then spend it to raise your stats at a Binary Grace.'],
-  ['Binary Graces', 'Golden lights around the map. Sit down at one to heal, raise your stats, travel to others you have found, or change saves.'],
-  ['Better weapons', 'Every class starts with a basic weapon. Find and loot stronger versions as you explore.'],
+  ['Binary Graces', 'Golden lights along the road and in the clearings. Sit down at one to heal, level up or load another save. Open the map anywhere to travel to the graces you have found.'],
+  ['Free sprinting', 'Run as far as you like in the woods. Only inside the boss arena does sprinting cost stamina.'],
+  ['Heavy attacks', 'Every weapon has a heavy attack of binary magic. Hold the button to charge it.'],
   ['Healing potions', 'You carry three. Refill them by resting at a Binary Grace.'],
-  ['Day and night', 'Every player shares the same day and night cycle.'],
   ['Play together', 'Everyone online is in the same world, in real time.'],
 ];
+
+/**
+ * Hartlof The Bull, painted in code in the same small dithered style as the area cards: a black bull's head
+ * with swept horns, white-hot eyes and a crown of binary digits, in gold light. Drawn once.
+ */
+function HartloffPortrait() {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  useEffect(() => {
+    const ctx = canvasRef.current?.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return;
+    ctx.imageSmoothingEnabled = false;
+    paintHartloff(ctx);
+    // The same 15-bit dither as the other cards, so it sits with them.
+    const image = ctx.getImageData(0, 0, 160, 240);
+    ditherTo15Bit(image);
+    ctx.putImageData(image, 0, 0);
+  }, []);
+  return (
+    <span className="vignette">
+      <canvas ref={canvasRef} width={160} height={240} aria-hidden="true" />
+    </span>
+  );
+}
+
+function paintHartloff(ctx: CanvasRenderingContext2D): void {
+  const W = 160;
+  const H = 240;
+  const sky = ctx.createLinearGradient(0, 0, 0, H);
+  sky.addColorStop(0, '#07040a');
+  sky.addColorStop(0.55, '#1a0d10');
+  sky.addColorStop(1, '#050304');
+  ctx.fillStyle = sky;
+  ctx.fillRect(0, 0, W, H);
+  const glow = (x: number, y: number, r: number, color: string) => {
+    const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+    g.addColorStop(0, color);
+    g.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(x - r, y - r, r * 2, r * 2);
+  };
+  glow(80, 96, 110, 'rgba(255, 196, 110, 0.42)');
+  glow(80, 40, 60, 'rgba(170, 120, 255, 0.28)');
+
+  // Faint chalk sums on the dark behind it.
+  ctx.font = '7px monospace';
+  ctx.fillStyle = 'rgba(232, 226, 210, 0.16)';
+  const chalk = ['P(A|B)', 'O(n log n)', 'f(n)=2f(n/2)+n', '0110 1001', 'log2 n', 'a -> b', 'x = x + 1', '1010 0111'];
+  chalk.forEach((line, index) => ctx.fillText(line, 6 + (index % 2) * 84, 128 + Math.floor(index / 2) * 26));
+
+  // The crown: a ring of digits floating over the head.
+  ctx.save();
+  ctx.translate(80, 40);
+  ctx.font = 'bold 9px monospace';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  for (let i = 0; i < 14; i += 1) {
+    const angle = (i / 14) * Math.PI * 2;
+    const x = Math.cos(angle) * 30;
+    const y = Math.sin(angle) * 8;
+    ctx.fillStyle = y < 0 ? 'rgba(255, 214, 140, 0.55)' : 'rgba(255, 228, 170, 0.95)';
+    ctx.fillText(i % 3 === 0 ? '0' : '1', x, y);
+  }
+  ctx.restore();
+  // The scholar's square plate at the crown's middle.
+  ctx.fillStyle = '#d9b66a';
+  ctx.beginPath();
+  ctx.moveTo(80, 32);
+  ctx.lineTo(96, 38);
+  ctx.lineTo(80, 44);
+  ctx.lineTo(64, 38);
+  ctx.closePath();
+  ctx.fill();
+
+  const shape = (points: Array<[number, number]>, fill: string | CanvasGradient) => {
+    ctx.fillStyle = fill;
+    ctx.beginPath();
+    points.forEach(([x, y], index) => (index ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+    ctx.closePath();
+    ctx.fill();
+  };
+  const mirrored = (points: Array<[number, number]>, fill: string | CanvasGradient) => {
+    shape(points, fill);
+    shape(points.map(([x, y]) => [160 - x, y] as [number, number]), fill);
+  };
+
+  // Shoulders and the mantle over them, then the horns, swept out and up like a crescent.
+  shape([[18, 240], [26, 170], [50, 140], [110, 140], [134, 170], [142, 240]], '#060405');
+  mirrored([[30, 176], [56, 146], [74, 160], [66, 240], [36, 240]], '#3a0f16');
+  mirrored([[34, 182], [40, 178], [44, 240], [38, 240]], '#c9a04f');
+  const horn = ctx.createLinearGradient(0, 74, 0, 14);
+  horn.addColorStop(0, '#9c8f78');
+  horn.addColorStop(0.45, '#eee3c8');
+  horn.addColorStop(1, '#ffcf6e');
+  mirrored([[58, 74], [40, 72], [22, 62], [10, 44], [8, 24], [16, 38], [28, 50], [44, 58], [60, 62]], horn);
+  mirrored([[8, 24], [6, 12], [12, 30]], '#ffd27a');
+  // Glowing bands etched round each horn.
+  ctx.strokeStyle = 'rgba(255, 214, 120, 0.85)';
+  ctx.lineWidth = 1;
+  for (const [x, y, dx, dy] of [[22, 58, 5, -8], [14, 46, 6, -5], [138, 58, -5, -8], [146, 46, -6, -5]]) {
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    ctx.lineTo(x + dx, y + dy);
+    ctx.stroke();
+  }
+  // The head: broad brow, long face, heavy muzzle.
+  const head: Array<[number, number]> = [[56, 62], [104, 62], [112, 80], [104, 104], [98, 150], [88, 166], [72, 166], [62, 150], [56, 104], [48, 80]];
+  // Gold light catching the edge of the head, from the glow behind it.
+  ctx.save();
+  ctx.shadowColor = 'rgba(255, 190, 100, 0.8)';
+  ctx.shadowBlur = 6;
+  shape(head, '#0a0708');
+  ctx.restore();
+  ctx.strokeStyle = 'rgba(255, 200, 120, 0.35)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  head.forEach(([x, y], index) => (index ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+  ctx.closePath();
+  ctx.stroke();
+  mirrored([[48, 80], [36, 86], [44, 96], [56, 94]], '#0a0708');
+  shape([[66, 146], [94, 146], [92, 164], [68, 164]], '#120c0d');
+  // Glowing circuit lines down the face.
+  ctx.strokeStyle = 'rgba(120, 230, 255, 0.7)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(80, 64);
+  ctx.lineTo(80, 84);
+  ctx.lineTo(72, 92);
+  ctx.lineTo(72, 120);
+  ctx.moveTo(80, 84);
+  ctx.lineTo(88, 92);
+  ctx.lineTo(88, 124);
+  ctx.moveTo(64, 70);
+  ctx.lineTo(70, 76);
+  ctx.moveTo(96, 70);
+  ctx.lineTo(90, 76);
+  ctx.stroke();
+  // White-hot eyes.
+  for (const x of [64, 96]) {
+    glow(x, 92, 10, 'rgba(255, 236, 170, 0.9)');
+    ctx.fillStyle = '#fffbe8';
+    ctx.fillRect(x - 3, 91, 6, 2);
+  }
+  // Breath, and gold light rising off the stole.
+  glow(80, 172, 22, 'rgba(255, 214, 150, 0.18)');
+  ctx.font = '6px monospace';
+  for (let i = 0; i < 18; i += 1) {
+    ctx.fillStyle = `rgba(255, 214, 120, ${0.25 + (i % 4) * 0.12})`;
+    ctx.fillText(i % 2 ? '1' : '0', 38 + ((i * 37) % 84), 236 - ((i * 23) % 60));
+  }
+}
 
 function useServerStats(): RealmStatus | null {
   const [status, setStatus] = useState<RealmStatus | null>(null);
@@ -183,7 +330,7 @@ export function HomePage() {
           )}
           <Divider className="hero__divider" />
           <p className="hero__tagline">
-            Explore a fallen kingdom, level up, and defeat the final boss with other players.
+            Run the dark woods, level up, and bring down Hartlof The Bull with everyone online.
           </p>
           <div className="hero__actions">
             {user ? (
@@ -223,10 +370,10 @@ export function HomePage() {
       </section>
 
       <section className="section section--world">
-        <SectionHeading eyebrow="The World" title="Five areas. One final boss.">
-          One connected world, shared with every player online.
+        <SectionHeading eyebrow="The World" title="One road. One boss.">
+          A small wood with one straight road north, shared with every player online.
         </SectionHeading>
-        <ol className="areas">
+        <ol className="areas areas--four">
           {AREAS.map((area, index) => (
             <Reveal as="li" key={area.kind} delay={index * 70} className="area">
               <Vignette kind={area.kind} art={area.art} />
@@ -243,15 +390,16 @@ export function HomePage() {
       <section className="section section--boss">
         <div className="boss">
           <Reveal className="boss__art">
-            <Vignette kind="sovereign" art="boss-sovereign" />
+            <HartloffPortrait />
           </Reveal>
           <Reveal className="boss__text">
             <p className="eyebrow">The Final Boss</p>
-            <h2>The Ashen Sovereign</h2>
+            <h2>Hartlof The Bull</h2>
             <p className="lede">
-              Every player in the world fights the same boss at the same time, and its health bar
-              goes down for everyone. When it dies, everyone sees who took part and who dealt the
-              most damage.
+              Professor of the Binary Arts: a huge black bull with glowing horns and a crown of
+              spinning digits. Walk through the golden mist to face it. Every player inside the
+              arena fights it together, and each one makes it tougher. When it falls, it comes back
+              one minute later.
             </p>
             <ul className="attacks">
               {ATTACKS.map(([name, text]) => (
@@ -261,11 +409,11 @@ export function HomePage() {
                 </li>
               ))}
             </ul>
-            <p className="boss__warning">At half health, it gets faster.</p>
+            <p className="boss__warning">At half health it rears up, and new attacks begin.</p>
           </Reveal>
         </div>
         <Reveal className="bossbar">
-          <p className="bossbar__name">The Ashen Sovereign</p>
+          <p className="bossbar__name">Hartlof The Bull</p>
           <div className="bossbar__track"><span /></div>
         </Reveal>
       </section>

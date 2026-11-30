@@ -2,24 +2,29 @@ import type { IncomingMessage, Server } from 'node:http';
 import { performance } from 'node:perf_hooks';
 import type { Duplex } from 'node:stream';
 import { WebSocket, WebSocketServer } from 'ws';
-import { findClass, sanitizeAppearance, DEFAULT_APPEARANCE } from '../../../shared/classes.js';
+import { DEFAULT_APPEARANCE, findClass, normalizeAppearance, sanitizeAppearance } from '../../../shared/classes.js';
 import { MAP } from '../../../shared/mapData.js';
 import {
   packSnapshot,
   WS_CLOSE_ABUSE,
   WS_CLOSE_EXPIRED,
   WS_CLOSE_REPLACED,
+  WS_CLOSE_REVOKED,
   type ServerMessage,
 } from '../../../shared/protocol.js';
 import { SNAPSHOT_EVERY_TICKS, TICK_DT } from '../../../shared/sim.js';
 import { pool } from '../shared/db.js';
 import { cookiesFrom, isAllowedOrigin } from '../shared/http.js';
-import { SESSION_COOKIE, verifySessionToken, type SessionClaims } from '../shared/jwt.js';
+import { SESSION_COOKIE, sessionIdHash, verifySessionToken, type SessionClaims } from '../shared/jwt.js';
 import { log } from '../shared/logger.js';
 import { avatarUrl } from './avatars.js';
 import { parseAction, parseInput, withLoadTestCreatures, World, type WorldPlayer } from './combat.js';
 import { Mode } from './creatures.js';
 import { ProgressStore } from './progress.js';
+import { sessions } from './sessions.js';
+
+/** The grace ids on today's map. A save may hold others from an older map, which are dropped on the way in. */
+const CURRENT_GRACES = new Set(MAP.graces.map((grace) => grace.id));
 
 const HEARTBEAT_MS = 25_000;
 const MAX_MESSAGE_BYTES = 1024;
@@ -35,10 +40,18 @@ const FLUSH_INTERVAL_MS = 3000;
 const CLOCK_INTERVAL_MS = 5;
 const MAX_CATCH_UP_TICKS = 3;
 const TICK_LOG_INTERVAL_MS = 10_000;
+// One account may have a few tabs open (only one of them plays); more than this is refused.
+const MAX_SOCKETS_PER_ACCOUNT = 3;
+// How often open sockets are checked against the sessions table, so a logout closes them within about this long.
+const REVOCATION_SWEEP_MS = 5000;
+// A client that ignores the close frame is cut off after this long.
+const CLOSE_GRACE_MS = 1000;
 
 interface Connection {
   socket: WebSocket;
   claims: SessionClaims;
+  /** sessionIdHash(claims.jti) as hex: the key the revocation sweep looks up. */
+  jtiHex: string;
   isAlive: boolean;
   messagesThisSecond: number;
 }
@@ -51,6 +64,8 @@ interface Seat {
 const connections = new Set<Connection>();
 const seats = new Map<string, Seat>();
 const lastConnectAt = new Map<string, number>();
+/** Handshakes waiting on the session check, per account, so they count toward MAX_SOCKETS_PER_ACCOUNT too. */
+const pendingHandshakes = new Map<string, number>();
 const progress = new ProgressStore((text, params) => pool.query(text, params));
 
 const world = new World({
@@ -102,6 +117,33 @@ export function onlineCount(): number {
   return seats.size;
 }
 
+/** A save was deleted: drop anything still waiting to be written for it, so nothing recreates or touches it. */
+export function forgetSave(userId: string, slot: number): void {
+  progress.forgetSlot(userId, slot);
+}
+
+/**
+ * Closes politely, then cuts the connection a second later in case the client never answers the close frame (a
+ * client can otherwise hold the socket open for the ws library's 30 s close timeout).
+ */
+const closing = new WeakSet<WebSocket>();
+
+function closeHard(socket: WebSocket, code: number, reason: string): void {
+  // Once is enough: a flooding client keeps sending after the close frame, and each message must not add a timer.
+  if (closing.has(socket)) return;
+  closing.add(socket);
+  socket.close(code, reason);
+  setTimeout(() => socket.terminate(), CLOSE_GRACE_MS).unref();
+}
+
+function openSocketsFor(userId: string): number {
+  let count = pendingHandshakes.get(userId) ?? 0;
+  for (const connection of connections) {
+    if (connection.claims.sub === userId) count += 1;
+  }
+  return count;
+}
+
 function send(socket: WebSocket, message: ServerMessage | string): void {
   if (socket.readyState !== WebSocket.OPEN) return;
   if (socket.bufferedAmount > MAX_BUFFERED_BYTES) {
@@ -123,7 +165,7 @@ function takeSeat(userId: string): void {
   if (!existing) return;
   seats.delete(userId);
   world.removePlayer(existing.player);
-  existing.connection.socket.close(WS_CLOSE_REPLACED, 'Opened in another tab');
+  closeHard(existing.connection.socket, WS_CLOSE_REPLACED, 'Opened in another tab');
   broadcast({ t: 'leave', id: existing.player.id });
   void progress.flushUser(userId);
 }
@@ -151,6 +193,10 @@ async function enterWorld(connection: Connection): Promise<void> {
   // Anything that failed to save is still waiting in memory, and it still belongs to this player.
   const unsaved = progress.unsaved(userId, loaded.slot);
   const unsavedAccount = progress.unsavedAccount(userId);
+  // Saves from the old, larger map may still name graces that no longer exist: only today's ids count.
+  const graces = loaded.graces.filter((id) => CURRENT_GRACES.has(id));
+  const storedRespawn = progress.unsavedRespawn(userId, loaded.slot) ?? loaded.respawnGrace;
+  const respawnGrace = storedRespawn !== null && CURRENT_GRACES.has(storedRespawn) ? storedRespawn : null;
   const player = world.addPlayer({
     userId,
     slot: loaded.slot,
@@ -160,7 +206,8 @@ async function enterWorld(connection: Connection): Promise<void> {
       username,
       avatarUrl: avatarUrl(loaded.avatarFile),
       classId: definition.id,
-      appearance: sanitizeAppearance(loaded.appearance) ?? DEFAULT_APPEARANCE,
+      // A save from before one-weapon-per-class may name a weapon its class no longer offers: clamp it, never crash.
+      appearance: normalizeAppearance(definition.id, sanitizeAppearance(loaded.appearance) ?? DEFAULT_APPEARANCE),
       level: loaded.level,
       stats: loaded.stats,
     },
@@ -168,8 +215,8 @@ async function enterWorld(connection: Connection): Promise<void> {
     enemies: loaded.enemies + unsavedAccount.enemies,
     animals: loaded.animals + unsavedAccount.animals,
     chests: loaded.chests,
-    graces: loaded.graces,
-    respawnGrace: loaded.respawnGrace,
+    graces,
+    respawnGrace,
     achievements: loaded.achievements,
   });
   const seat: Seat = { connection, player };
@@ -284,6 +331,41 @@ function refuse(socket: Duplex, status: string): void {
   socket.destroy();
 }
 
+let sweeping = false;
+
+/**
+ * Closes every open socket whose login has ended (logged out, or expired) with one batched query. A database error
+ * skips the round: failing open here only for the sweep means a short hiccup can't kick the whole class out, while
+ * new handshakes and every REST call still fail closed.
+ */
+async function sweepRevokedSessions(): Promise<void> {
+  if (sweeping || connections.size === 0) return;
+  sweeping = true;
+  try {
+    const byHash = new Map<string, Connection[]>();
+    for (const connection of connections) {
+      const group = byHash.get(connection.jtiHex);
+      if (group) group.push(connection);
+      else byHash.set(connection.jtiHex, [connection]);
+    }
+    const live = await sessions.liveHashes([...byHash.keys()].map((hex) => Buffer.from(hex, 'hex')));
+    for (const [hex, group] of byHash) {
+      if (live.has(hex)) continue;
+      for (const connection of group) {
+        // It may have closed during the query.
+        if (!connections.has(connection)) continue;
+        leaveWorld(connection);
+        closeHard(connection.socket, WS_CLOSE_REVOKED, 'Logged out');
+        log('info', 'ws_revoked', { username: connection.claims.username });
+      }
+    }
+  } catch (err) {
+    log('warn', 'session_sweep_failed', { message: err instanceof Error ? err.message : String(err) });
+  } finally {
+    sweeping = false;
+  }
+}
+
 export function attachRealtime(server: Server, publicKey: string): void {
   const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_MESSAGE_BYTES });
 
@@ -310,9 +392,29 @@ export function attachRealtime(server: Server, publicKey: string): void {
       refuse(socket, '429 Too Many Requests');
       return;
     }
+    if (openSocketsFor(claims.sub) >= MAX_SOCKETS_PER_ACCOUNT) {
+      log('warn', 'ws_refused', { reason: 'too_many_sockets', username: claims.username });
+      refuse(socket, '429 Too Many Requests');
+      return;
+    }
     lastConnectAt.set(claims.sub, now);
-    wss.handleUpgrade(req, socket, head, (ws) => {
-      const connection: Connection = { socket: ws, claims, isAlive: true, messagesThisSecond: 0 };
+    // The raw socket may error or close while the session is checked; without a listener that would crash.
+    socket.on('error', () => socket.destroy());
+    const userId = claims.sub;
+    pendingHandshakes.set(userId, (pendingHandshakes.get(userId) ?? 0) + 1);
+    const handshakeDone = (): void => {
+      const left = (pendingHandshakes.get(userId) ?? 1) - 1;
+      if (left > 0) pendingHandshakes.set(userId, left);
+      else pendingHandshakes.delete(userId);
+    };
+    const upgrade = (): void => wss.handleUpgrade(req, socket, head, (ws) => {
+      const connection: Connection = {
+        socket: ws,
+        claims,
+        jtiHex: sessionIdHash(claims.jti).toString('hex'),
+        isAlive: true,
+        messagesThisSecond: 0,
+      };
       connections.add(connection);
 
       // A socket keeps its identity for as long as it is open, so it ends with the token.
@@ -320,7 +422,7 @@ export function attachRealtime(server: Server, publicKey: string): void {
       // A client can ignore a close frame for 30 seconds, so the player leaves the world right away.
       const expiryTimer = setTimeout(() => {
         leaveWorld(connection);
-        ws.close(WS_CLOSE_EXPIRED, 'Session expired');
+        closeHard(ws, WS_CLOSE_EXPIRED, 'Session expired');
       }, expiresInMs);
       expiryTimer.unref();
 
@@ -328,7 +430,7 @@ export function attachRealtime(server: Server, publicKey: string): void {
         connection.messagesThisSecond += 1;
         if (connection.messagesThisSecond <= MAX_MESSAGES_PER_SECOND) return false;
         leaveWorld(connection);
-        ws.close(WS_CLOSE_ABUSE, 'Too many messages');
+        closeHard(ws, WS_CLOSE_ABUSE, 'Too many messages');
         return true;
       };
 
@@ -365,9 +467,28 @@ export function attachRealtime(server: Server, publicKey: string): void {
         ws.close(1011, 'Could not enter the world');
       });
     });
+
+    // A revocation check, not identity: identity is the verified claims above. A logged-out token is refused.
+    sessions.isLive(claims).then(
+      (live) => {
+        handshakeDone();
+        if (socket.destroyed) return;
+        if (!live) {
+          refuse(socket, '401 Unauthorized');
+          return;
+        }
+        upgrade();
+      },
+      () => {
+        handshakeDone();
+        if (!socket.destroyed) refuse(socket, '503 Service Unavailable');
+      },
+    );
   });
 
   startClock();
+
+  setInterval(() => void sweepRevokedSessions(), REVOCATION_SWEEP_MS).unref();
 
   // Saved in batches, so one slow write can't hold up the game.
   setInterval(() => void progress.flush(), FLUSH_INTERVAL_MS).unref();

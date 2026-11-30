@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { DEFAULT_APPEARANCE, type ClassId } from '../../../shared/classes';
-import { WEAPONS, weaponFor } from '../../../shared/combat';
+import { WEAPONS, heavyShares, weaponFor } from '../../../shared/combat';
 import { DODGE_SECONDS, STAGGER_SECONDS, type AnimationId } from '../../../shared/sim';
 import { ARMORY, CRITICAL_IMPACT_AT, CRITICAL_SECONDS } from './armory';
 import { createCharacter, type CharacterModel } from './characters';
@@ -75,7 +75,8 @@ async function modelFor(classId: ClassId, variant: number, body: number): Promis
     scene.remove(model.root);
     model.dispose();
   }
-  model = await createCharacter(classId, { ...DEFAULT_APPEARANCE, variant, body, hair: 1 });
+  // Every weapon in the armory, including the ones no class offers any more.
+  model = await createCharacter(classId, { ...DEFAULT_APPEARANCE, variant, body, hair: 1 }, undefined, { anyWeapon: true });
   modelKey = key;
   scene.add(model.root);
   return model;
@@ -86,10 +87,26 @@ function placeRoot(character: CharacterModel): void {
   character.root.position.copy(character.criticalRootOffset(rootShift));
 }
 
+/** A heavy's charge in the lab: how many seconds to hold it at the hold key, and how long a full charge takes. */
+const heavyHold = { left: 0, full: 1, held: 0 };
+
+/** Says what a player holding the button for heavyHold.left seconds would, once the keys reach the hold. */
+function driveHeavy(character: CharacterModel, dt: number): void {
+  const phase = character.heavyPhase();
+  if (phase < 0) return;
+  const holding = heavyHold.left > 0 && phase >= character.heavyMarks().hold - 1e-6;
+  if (holding) {
+    heavyHold.left -= dt;
+    heavyHold.held += dt;
+  }
+  character.setHeavyHold(holding, Math.min(1, heavyHold.held / heavyHold.full));
+}
+
 function step(character: CharacterModel, seconds: number): void {
   let left = seconds;
   while (left > 1e-6) {
     const dt = Math.min(FRAME, left);
+    driveHeavy(character, dt);
     character.update(dt);
     placeRoot(character);
     left -= dt;
@@ -141,6 +158,8 @@ interface ShowOptions {
   attackIndex?: number;
   /** Plays the attack before it first, so this one starts from where that one ended. */
   combo?: boolean;
+  /** A heavy only: seconds to hold it charging at the hold key. */
+  hold?: number;
   /** Camera angle around the character, in degrees. 0 is in front of them. */
   angle: number;
   distance?: number;
@@ -149,6 +168,7 @@ interface ShowOptions {
 
 function secondsFor(character: CharacterModel, animation: LabAnimation): number {
   if (animation === 'critical') return CRITICAL_SECONDS;
+  if (animation === 'heavy') return character.heavySeconds + Math.max(0, heavyHold.left);
   return animation === 'attack' ? character.attackSeconds : SHOWN_SECONDS[animation] ?? 1;
 }
 
@@ -161,6 +181,7 @@ function begin(character: CharacterModel, animation: LabAnimation): void {
 /** Freezes a moment of an animation and draws it. Returns the arms' stretch: above 1, a hand can't get there. */
 async function show(options: ShowOptions): Promise<number> {
   const character = await modelFor(options.classId, options.variant, options.body ?? 0);
+  armHeavy(options.classId, options.variant, options.hold);
   trail.visible = false;
   impactMark.visible = false;
   settle(character);
@@ -190,6 +211,8 @@ interface StripOptions {
   /** An attack's number in the weapon's list, or the name of another animation, or 'critical'. */
   what: number | LabAnimation;
   combo?: boolean;
+  /** A heavy only: seconds to hold it charging at the hold key. */
+  hold?: number;
   angles: number[];
   frames: number;
   cellWidth?: number;
@@ -236,14 +259,17 @@ async function makeStrip(options: StripOptions): Promise<StripResult> {
   const animation: LabAnimation = typeof options.what === 'number' ? 'attack' : options.what;
   const isCritical = animation === 'critical';
   const attackIndex = typeof options.what === 'number' ? options.what : 0;
+  armHeavy(options.classId, options.variant, options.hold);
   const seconds = secondsFor(character, animation);
-  const hitAt = isAttack ? character.impactKeyAt(attackIndex) : isCritical ? CRITICAL_IMPACT_AT : null;
+  const heavyImpact = animation === 'heavy' ? heavyImpactShare(character, options.hold ?? 0) : null;
+  const hitAt = isAttack ? character.impactKeyAt(attackIndex) : isCritical ? CRITICAL_IMPACT_AT : heavyImpact;
   const footer = isCritical ? FOOTER_HEIGHT : 0;
   let furthestForward = 0;
   let highestUp = 0;
 
   const start = () => {
     settle(character);
+    armHeavy(options.classId, options.variant, options.hold);
     if (isAttack) {
       bossBlock.visible = false;
       startAttack(character, attackIndex, !!options.combo, setup.attacks.length);
@@ -358,6 +384,21 @@ async function makeStrip(options: StripOptions): Promise<StripResult> {
 }
 
 
+/** Sets up the lab's charge for the next heavy: how long to hold, and how long a full charge takes on this weapon. */
+function armHeavy(classId: ClassId, variant: number, hold: number | undefined): void {
+  const heavy = (WEAPONS[classId][variant] ?? weaponFor(classId, variant)).heavy;
+  heavyHold.left = Math.max(0, hold ?? 0);
+  heavyHold.full = heavy && heavy.chargeSeconds > 0 ? heavy.chargeSeconds : 1;
+  heavyHold.held = 0;
+}
+
+/** Where the heavy's impact falls in real time, as a share of the whole thing including the time held. */
+function heavyImpactShare(character: CharacterModel, hold: number): number {
+  const total = character.heavySeconds + Math.max(0, hold);
+  if (!(total > 0)) return 0.5;
+  return (character.heavyMarks().impact * character.heavySeconds + Math.max(0, hold)) / total;
+}
+
 // One at a time, because several scripts can share this page.
 let queue: Promise<unknown> = Promise.resolve();
 function strip(options: StripOptions): Promise<StripResult> {
@@ -389,6 +430,24 @@ function validate(): string[] {
           if (k > 0 && key.at <= attack.keys![k - 1].at) issues.push(`${name}: key ${k} is out of order`);
         });
       });
+      const heavyMoves = setup.heavy;
+      const heavyRules = (WEAPONS[classId][variant] ?? weaponFor(classId, variant)).heavy;
+      if (heavyMoves && heavyRules) {
+        const name = `${setup.label} heavy`;
+        const { hold, hit } = heavyShares(heavyRules);
+        const holds = heavyMoves.keys.filter((key) => key.hold);
+        const impacts = heavyMoves.keys.filter((key) => key.impact);
+        if (holds.length !== 1) issues.push(`${name}: has ${holds.length} hold keys`);
+        else if (Math.abs(holds[0].at - hold) > 1e-9) issues.push(`${name}: hold at ${holds[0].at}, the rules hold at ${hold}`);
+        if (impacts.length !== 1) issues.push(`${name}: has ${impacts.length} impact keys`);
+        else if (Math.abs(impacts[0].at - hit) > 1e-9) issues.push(`${name}: impact at ${impacts[0].at}, the rules hit at ${hit}`);
+        heavyMoves.keys.forEach((key, k) => {
+          if (k > 0 && key.at <= heavyMoves.keys[k - 1].at) issues.push(`${name}: key ${k} is out of order`);
+        });
+        for (const [mark, at] of Object.entries(heavyMoves.marks ?? {})) {
+          if (!(at >= 0 && at <= 1)) issues.push(`${name}: mark ${mark} at ${at} is outside 0 to 1`);
+        }
+      } else if (heavyRules) issues.push(`${setup.label}: has a heavy in the rules but no heavy keys`);
       const critical = setup.critical;
       if (critical) {
         const name = `${setup.label} critical`;

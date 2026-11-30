@@ -23,6 +23,8 @@ import {
   type PlayerSnapshot,
   type ServerMessage,
 } from '../../shared/protocol.js';
+import { ARENA_FIGHT, ARENA_FOG } from '../../shared/arena.js';
+import { FOG_GATE } from '../../shared/layout.js';
 import { deriveStats, TICK_RATE } from '../../shared/sim.js';
 
 const BASE = process.env.BASE_URL ?? 'http://localhost:8080';
@@ -62,7 +64,8 @@ class Client {
 async function freshCharacter(classId: ClassId, variant = 0): Promise<Client> {
   const client = new Client();
   const { token } = (await (await client.fetch('/auth/xsrf')).json()) as { token: string };
-  const username = `c${randomBytes(6).toString('hex')}`;
+  // Throwaway accounts start with 'demo' (usernames can't hold '_').
+  const username = `demo${randomBytes(6).toString('hex')}`;
   const registered = await client.fetch('/register', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-XSRF-Token': token },
@@ -488,5 +491,43 @@ describe('combat by real play', () => {
     }, 10_000);
     assert.equal(saved.deaths, 1);
     assert.equal(player.closed, false);
+  });
+
+  it('runs up the road for free, walks in through the mist, joins the boss fight, and the mist will not let go', async () => {
+    const client = await freshCharacter('juggernaut');
+    const player = await Player.enter(client);
+    const maxStamina = deriveStats(CLASSES.find((item) => item.id === 'juggernaut')!.baseStats).maxStamina;
+    // Just short of the mist, on the road side. Sprinting all the way costs nothing outside a fight.
+    await player.walkTo(FOG_GATE.x, FOG_GATE.z + 2.6, 0.8, 'the fog gate');
+    assert.equal(player.me[4], maxStamina, 'endless sprint on the way');
+    if ((player.me[23] & ARENA_FOG) === 0) {
+      // The boss is down right now (another test or player beat it): there is no mist to walk through.
+      return;
+    }
+    const you = player.welcome.you;
+    const since = player.events.length;
+    for (let tries = 0; tries < 30 && !player.events.slice(since).some((event) => event.k === 'fogEnter' && event.v === you); tries += 1) {
+      player.send(0, 0, Math.PI, FLAG_INTERACT);
+      await sleep(1000 / TICK_RATE);
+    }
+    assert.ok(player.events.some((event) => event.k === 'fogEnter' && event.v === you), 'the walk began');
+    // Ignored while walking: it tries to run back out the whole time.
+    await until('walking through', async () => {
+      player.send(0, 1, 0, FLAG_RUN);
+      return (player.me[23] & ARENA_FIGHT) !== 0;
+    }, 6000);
+    assert.ok(player.me[2] < FOG_GATE.z - 1, `inside, at z ${player.me[2]}`);
+    const bar = await until('the boss bar', () => player.latest.b, 3000);
+    assert.equal(bar.length, 8);
+    assert.equal(bar[1], CREATURE_BY_ID.get('bull_boss')!.index);
+    assert.ok(bar[6] >= 1, 'counted as a fighter');
+    // Back to the mist from inside: sealed.
+    const mark = player.messages.length;
+    await until('the sealed notice', async () => {
+      player.send(0, 1, 0, FLAG_INTERACT);
+      await sleep(1000 / TICK_RATE);
+      return player.messages.slice(mark).find((message) => message.t === 'refused' && message.reason === 'fog_sealed');
+    }, 6000);
+    assert.ok(player.me[2] < FOG_GATE.z, 'still inside');
   });
 });

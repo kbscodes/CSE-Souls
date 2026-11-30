@@ -11,8 +11,15 @@ import {
   safeEqual,
   XSRF_HEADER,
 } from '../shared/http.js';
-import { CLASSES, DEFAULT_APPEARANCE, findClass, sanitizeAppearance } from '../../../shared/classes.js';
+import {
+  CLASSES,
+  DEFAULT_APPEARANCE,
+  findClass,
+  normalizeAppearance,
+  sanitizeAppearance,
+} from '../../../shared/classes.js';
 import { parseSlot, SAVE_SLOTS } from '../../../shared/graces.js';
+import { MAP } from '../../../shared/mapData.js';
 import { SESSION_COOKIE, verifySessionToken } from '../shared/jwt.js';
 import { log } from '../shared/logger.js';
 import {
@@ -33,7 +40,8 @@ import {
   renderEmblem,
 } from './avatarSources.js';
 import { loadPublicKey } from './keys.js';
-import { attachRealtime, canSwitchSave, onlineCount, seatedSlot } from './realtime.js';
+import { attachRealtime, canSwitchSave, forgetSave, onlineCount, seatedSlot } from './realtime.js';
+import { sessions } from './sessions.js';
 
 const PORT = Number(process.env.PORT ?? 3000);
 const PUBLIC_DIR = path.resolve('public');
@@ -49,9 +57,12 @@ app.get('/healthz', (_req, res) => {
   res.json({ ok: true });
 });
 
-// Identity comes only from the verified JWT. The database is never asked who someone is.
-app.use((req, _res, next) => {
-  req.auth = verifySessionToken(req.cookies[SESSION_COOKIE], publicKey);
+// Identity comes only from the verified JWT. The database is never asked who someone is: it is only asked whether
+// that login has been ended (logged out), through the sessions table. Static files and the page shell need no
+// identity, so only /api pays for the check. The answer is cached for 2 s (sessions.ts).
+app.use('/api', async (req, _res, next) => {
+  const claims = verifySessionToken(req.cookies[SESSION_COOKIE], publicKey);
+  req.auth = claims && (await sessions.isLive(claims)) ? claims : null;
   next();
 });
 
@@ -220,6 +231,16 @@ async function activeSlot(userId: string): Promise<number> {
 
 const NO_SLOT = 'There is no save with that number.';
 const REST_FIRST = 'Rest at a Binary Grace before changing to another save.';
+const LEAVE_FIRST = 'Leave the game before changing this character.';
+const PLAYING_SAVE = 'You cannot delete the save you are playing. Load another save first.';
+const EMPTY_SAVE = 'That save is already empty.';
+
+/** A stored look, cleaned, with its weapon made one the class still offers (a save from before R2 may not be). */
+function storedAppearance(row: { class_id: string; appearance: unknown }) {
+  const clean = sanitizeAppearance(row.appearance) ?? DEFAULT_APPEARANCE;
+  const definition = findClass(row.class_id);
+  return definition ? normalizeAppearance(definition.id, clean) : clean;
+}
 
 // Every query below is keyed by the id in the verified session, so a slot number can only ever
 // mean one of the logged-in player's own saves. Another account's saves can't be named at all.
@@ -227,7 +248,10 @@ app.get('/api/character', requireAuth, async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   // Query strings are always text, so only these exact forms count as a slot.
   const asked = req.query.slot;
-  const slot = asked === undefined ? await activeSlot(req.auth!.sub) : parseSlot(/^[1-9]$/.test(String(asked)) ? Number(asked) : null);
+  const slot =
+    asked === undefined
+      ? await activeSlot(req.auth!.sub)
+      : parseSlot(typeof asked === 'string' && /^(?:[1-9]|10)$/.test(asked) ? Number(asked) : null);
   if (slot === null) {
     res.status(400).json({ error: NO_SLOT });
     return;
@@ -237,11 +261,7 @@ app.get('/api/character', requireAuth, async (req, res) => {
     [req.auth!.sub, slot],
   );
   const row = rows[0];
-  res.json({
-    character: row
-      ? { classId: row.class_id, appearance: sanitizeAppearance(row.appearance) ?? DEFAULT_APPEARANCE }
-      : null,
-  });
+  res.json({ character: row ? { classId: row.class_id, appearance: storedAppearance(row) } : null });
 });
 
 // Saving makes this the save in play. A character whose stats were raised keeps its class and stats,
@@ -278,15 +298,22 @@ app.post('/api/character', ...stateChange, express.json({ limit: '2kb' }), async
     res.status(400).json({ error: 'That character could not be saved.' });
     return;
   }
-  // Saving another slot would change saves, which has the same rule as loading one.
   const seated = seatedSlot(userId);
+  // The world holds the save in play in memory and writes it back, so rewriting it underneath would be lost or,
+  // worse, mix two characters. Change it from outside the game.
+  if (seated !== null && seated === slot) {
+    res.status(409).json({ error: LEAVE_FIRST });
+    return;
+  }
+  // Saving another slot would change saves, which has the same rule as loading one.
   if (seated !== null && seated !== slot && !canSwitchSave(userId)) {
     res.status(409).json({ error: REST_FIRST });
     return;
   }
+  const look = normalizeAppearance(definition.id, cleanAppearance);
   const { strength, dexterity, arcane, speed, stamina, health } = definition.baseStats;
   const { rowCount } = await pool.query(SAVE_CHARACTER_SQL, [
-    userId, slot, definition.id, JSON.stringify(cleanAppearance), strength, dexterity, arcane, speed, stamina, health,
+    userId, slot, definition.id, JSON.stringify(look), strength, dexterity, arcane, speed, stamina, health,
   ]);
   if (rowCount !== 1) {
     res.status(409).json({
@@ -295,10 +322,13 @@ app.post('/api/character', ...stateChange, express.json({ limit: '2kb' }), async
     return;
   }
   log('info', 'character_saved', { username: req.auth!.username, classId: definition.id, slot });
-  res.json({ classId: definition.id, appearance: cleanAppearance });
+  res.json({ classId: definition.id, appearance: look });
 });
 
 // ---- Saves ------------------------------------------------------------------------------
+
+/** The grace ids on today's map, for counting a save's lit graces. */
+const CURRENT_GRACE_IDS = MAP.graces.map((grace) => grace.id);
 
 app.get('/api/saves', requireAuth, async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
@@ -312,9 +342,11 @@ app.get('/api/saves', requireAuth, async (req, res) => {
     graces: string;
   }>(
     `SELECT c.slot, c.class_id, c.level, c.binary_dust, c.updated_at,
-            (SELECT COUNT(*) FROM discovered_graces g WHERE g.user_id = c.user_id AND g.slot = c.slot) AS graces
+            (SELECT COUNT(*) FROM discovered_graces g
+             WHERE g.user_id = c.user_id AND g.slot = c.slot AND g.grace_id = ANY($2::int[])) AS graces
      FROM character_saves c WHERE c.user_id = $1`,
-    [userId],
+    // Only graces on today's map count: an old save may still list some from the bigger map.
+    [userId, CURRENT_GRACE_IDS],
   );
   const slots = Array.from({ length: SAVE_SLOTS }, (_, index) => {
     const row = rows.find((item) => item.slot === index + 1);
@@ -357,6 +389,36 @@ app.post('/api/saves/select', ...stateChange, express.json({ limit: '1kb' }), as
   }
   log('info', 'save_selected', { username: req.auth!.username, slot });
   res.json({ active: slot });
+});
+
+// Deleting a save removes its character, its opened chests and its lit graces (ON DELETE CASCADE). The save in play
+// can never be deleted: the world may be holding it, and the account must always point at a save.
+app.post('/api/saves/delete', ...stateChange, express.json({ limit: '1kb' }), async (req, res) => {
+  const slot = parseSlot((req.body as { slot?: unknown } | undefined)?.slot);
+  if (slot === null) {
+    res.status(400).json({ error: NO_SLOT });
+    return;
+  }
+  const userId = req.auth!.sub;
+  if (seatedSlot(userId) === slot || (await activeSlot(userId)) === slot) {
+    res.status(409).json({ error: PLAYING_SAVE });
+    return;
+  }
+  // One statement, so a save that became the active one since the check above is still never deleted.
+  const { rows } = await pool.query<{ slot: number }>(
+    `DELETE FROM character_saves c USING player_profiles p
+     WHERE c.user_id = $1 AND c.slot = $2 AND p.user_id = c.user_id AND p.active_slot <> c.slot
+     RETURNING c.slot`,
+    [userId, slot],
+  );
+  if (rows.length === 0) {
+    const raced = seatedSlot(userId) === slot || (await activeSlot(userId)) === slot;
+    res.status(raced ? 409 : 404).json({ error: raced ? PLAYING_SAVE : EMPTY_SAVE });
+    return;
+  }
+  forgetSave(userId, slot);
+  log('info', 'save_deleted', { username: req.auth!.username, slot });
+  res.json({ deleted: slot });
 });
 
 // ---- Avatars ----------------------------------------------------------------------------

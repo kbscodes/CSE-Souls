@@ -5,6 +5,7 @@ import { ATLAS } from './atlas';
 import { BossFx } from './boss';
 import { CorpseDissolver } from './dissolve';
 import { HealRibbons } from './healRibbons';
+import { HeavyFx } from './heavy';
 import {
   COLLECTOR_SLOTS, FACE_BASE, FACE_CAMERA, FACE_DIGIT, FACE_GROUND, FACE_VELOCITY, MOVE_COLLECT, MOVE_ORBIT, ParticlePool,
   type ParticleSpec,
@@ -155,8 +156,10 @@ export class GameFx {
   groundY = 0;
   /** Every spell's bolts, crescents, meteors and light. */
   readonly arcane: ArcaneFx;
-  /** The Great Bull's ground warnings, fireballs and heavy moves. */
+  /** Hartlof The Bull's ground warnings, projectiles, rain marks, gravity well and heavy moves. */
   readonly boss: BossFx;
+  /** Heavy attacks: windup, charge, release, the katana's wave, the bow's lance and heavy hits (fx/heavy.ts). */
+  readonly heavy: HeavyFx;
 
   private readonly pool: ParticlePool;
   private readonly trails: TrailPool;
@@ -199,7 +202,8 @@ export class GameFx {
     scene.add(this.pool.mesh);
     this.healing = new HealRibbons(scene, this.pool);
     this.arcane = new ArcaneFx(scene, camera, this.pool, (x, y, z, color, intensity, decay) => this.lightAt(x, y, z, color, intensity, decay));
-    this.boss = new BossFx(scene, this.pool, (x, y, z, color, intensity, decay) => this.lightAt(x, y, z, color, intensity, decay));
+    this.boss = new BossFx(scene, this.pool, (x, y, z, color, intensity, decay) => this.lightAt(x, y, z, color, intensity, decay), this.digits);
+    this.heavy = new HeavyFx(scene, camera, this.pool, (x, y, z, color, intensity, decay) => this.lightAt(x, y, z, color, intensity, decay), this.digits);
 
     const color = (values: readonly [number, number, number]) => new THREE.Color(values[0], values[1], values[2]);
     this.trails = new TrailPool(
@@ -243,6 +247,8 @@ export class GameFx {
     this.healing.update(seconds);
     this.arcane.update(seconds);
     this.boss.update(seconds);
+    this.heavy.groundY = this.groundY;
+    this.heavy.update(seconds);
     const fog = this.scene.fog;
     if (fog instanceof THREE.Fog) this.pool.setFog(fog.near, fog.far, fog.color);
 
@@ -292,6 +298,7 @@ export class GameFx {
     this.healing.dispose();
     this.arcane.dispose();
     this.boss.dispose();
+    this.heavy.dispose();
     this.atlas.dispose();
     this.digits.dispose();
     this.arrows.geometry.dispose();

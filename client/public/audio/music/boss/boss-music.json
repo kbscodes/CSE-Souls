@@ -1,65 +1,99 @@
 {
-  "bpm": 112,
-  "beatSeconds": 0.5357142857142857,
-  "barSeconds": 2.142857142857143,
-  "loopBars": 24,
-  "decoderOffsetSeconds": 0.0,
+  "version": 2,
+  "title": "Hartlof The Bull",
+  "bpm": 150,
+  "barSeconds": 1.6,
+  "loopBars": 16,
   "loopStart": 0.5,
-  "loopEnd": 51.928571,
-  "firstBeatAfterLoopStart": 0.004399,
-  "introHitAt": 4.290113,
-  "stingerHitAt": 0.62,
+  "loopEnd": 26.1,
+  "firstBeatAfterLoopStart": 0.0,
+  "introHitAt": 3.3,
+  "format": "m4a",
+  "files": {
+    "low": "boss-low.m4a",
+    "main": "boss-main.m4a",
+    "high": "boss-high.m4a",
+    "p2": "boss-p2.m4a",
+    "intro": "boss-intro.m4a",
+    "stinger": "boss-stinger-stun.m4a",
+    "outro": "boss-outro.m4a",
+    "victory": "boss-victory.m4a"
+  },
   "chords": [
     "Dm",
     "Dm",
-    "Dm",
-    "Dm",
-    "Dm",
-    "Dm",
-    "Dm",
-    "Dm",
-    "Dm",
-    "Dm",
-    "Dm",
-    "Dm",
-    "Dm",
     "Bb",
+    "A",
     "Dm",
-    "Fm",
-    "Fm",
-    "Bbm",
-    "C#",
-    "Fm",
-    "Fm",
-    "Bbm",
+    "Eb",
+    "Gm",
+    "A",
+    "Bb",
+    "C",
     "Dm",
-    "Gm"
+    "Eb",
+    "Dm",
+    "Eb",
+    "Bb",
+    "A"
   ],
-  "source": {
-    "title": "Final Battle of the Dark Wizards",
-    "author": "Kevin MacLeod (incompetech.com)",
-    "license": "CC BY 4.0",
-    "licenseUrl": "https://creativecommons.org/licenses/by/4.0/",
-    "sectionSeconds": [
-      131.139,
-      182.5676
-    ]
-  },
-  "seam": {
-    "boss-low": {
-      "jump": 0.00154,
-      "p50": 0.00125,
-      "p99": 0.00382
+  "source": "Original, synthesized by tools/build-boss-theme.py",
+  "measured": {
+    "layers": {
+      "low": {
+        "decoderLagSamples": 0,
+        "seamJump": 0.00089,
+        "seamCorrelation": 0.99965,
+        "rmsDb": -21.72,
+        "peakDb": -12.37,
+        "bytes": 365469
+      },
+      "main": {
+        "decoderLagSamples": 0,
+        "seamJump": 0.00833,
+        "seamCorrelation": 0.99904,
+        "rmsDb": -21.22,
+        "peakDb": -7.95,
+        "bytes": 528327
+      },
+      "high": {
+        "decoderLagSamples": 0,
+        "seamJump": 0.00299,
+        "seamCorrelation": 0.99955,
+        "rmsDb": -23.72,
+        "peakDb": -10.93,
+        "bytes": 531881
+      },
+      "p2": {
+        "decoderLagSamples": 0,
+        "seamJump": 0.01508,
+        "seamCorrelation": 0.99902,
+        "rmsDb": -22.22,
+        "peakDb": -12.65,
+        "bytes": 525861
+      }
     },
-    "boss-main": {
-      "jump": 0.02464,
-      "p50": 0.01536,
-      "p99": 0.12889
-    },
-    "boss-high": {
-      "jump": 0.03315,
-      "p50": 0.0177,
-      "p99": 0.16379
+    "oneShots": {
+      "intro": {
+        "rmsDb": -16.5,
+        "peakDb": -1.64,
+        "bytes": 110949
+      },
+      "stinger": {
+        "rmsDb": -16.0,
+        "peakDb": -4.33,
+        "bytes": 27729
+      },
+      "outro": {
+        "rmsDb": -19.0,
+        "peakDb": -5.69,
+        "bytes": 97454
+      },
+      "victory": {
+        "rmsDb": -19.0,
+        "peakDb": -5.49,
+        "bytes": 109607
+      }
     }
   }
 }
