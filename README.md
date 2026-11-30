@@ -221,6 +221,12 @@ resets after everyone leaves or falls, the server saves one recording for the wh
 pause, seek backward or forward, and play at 0.25x, 0.5x, 1x or 2x speed. Any logged-in player can watch
 these public-world encounters. Fights from before this feature was installed cannot be recovered.
 
+The list defaults to **My fights**, which includes encounters containing your account's username
+(across your character saves, including group fights). Choose **All players** to browse all retained
+encounters; **Filter by player** matches any participant's username, ignoring case and accepting partial
+names. Filters remain selected when opening a recording and returning to the list. These are browsing
+filters, not private recordings: logged-in players can still open shared replay links.
+
 This implements temporal recording and reconstruction, beyond ordinary CRUD: the authoritative
 30 Hz simulation is sampled at 10 Hz, while combat events are timestamped every tick so events between
 snapshots are retained. Participants within 65 meters of the arena have their appearance and stats

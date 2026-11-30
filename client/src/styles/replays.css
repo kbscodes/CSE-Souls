@@ -5,7 +5,7 @@
 .replay-scene canvas { display: block; touch-action: none; }
 .replay-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 1rem; margin: 1rem 0; }
 .replay-controls input[type=range] { width: 100%; accent-color: #d5b377; }
-.replay-controls select { color: #eee4cd; background: #24241d; padding: .4rem; border: 1px solid #706044; }
+.replay-controls select, .replay-controls input[type=search] { color: #eee4cd; background: #24241d; padding: .4rem; border: 1px solid #706044; }
 .replay-list { display: grid; gap: 1rem; margin-top: 1.5rem; }
 .replay-card { display: grid; gap: .4rem; padding: 1.2rem; border: 1px solid #706044; background: #202019; border-radius: 6px; color: inherit; text-decoration: none; }
 .replay-card:hover { border-color: #e7c487; }

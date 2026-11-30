@@ -3,6 +3,7 @@ import { Link, useSearchParams } from 'react-router-dom';
 import { replayFrameIndex, type BossReplay, type ReplaySummary } from '../../../shared/replay';
 import { MAP } from '../../../shared/mapData';
 import { ReplayScene } from '../game/ReplayScene';
+import { useSession } from '../session';
 import '../styles/replays.css';
 
 const time = (ms: number) => `${Math.floor(ms / 60000)}:${Math.floor(ms / 1000 % 60).toString().padStart(2, '0')}`;
@@ -86,8 +87,15 @@ function Viewer({ replay }: { replay: BossReplay }) {
 }
 
 export default function ReplaysPage() {
-  const [params] = useSearchParams();
+  const [params, setParams] = useSearchParams();
+  const { user } = useSession();
   const id = params.get('id');
+  const scope = params.get('scope') === 'all' ? 'all' : 'mine';
+  const player = params.get('player') ?? '';
+  const listParams = new URLSearchParams();
+  if (scope === 'all') listParams.set('scope', 'all');
+  if (scope === 'all' && player) listParams.set('player', player);
+  const listUrl = `/replays${listParams.size ? `?${listParams}` : ''}`;
   const [list, setList] = useState<ReplaySummary[]>([]);
   const [replay, setReplay] = useState<BossReplay | null>(null);
   const [error, setError] = useState('');
@@ -102,28 +110,46 @@ export default function ReplaysPage() {
         if (data.version !== 1 || !data.frames.length) throw new Error('This replay format is not supported.');
         if (!controller.signal.aborted) setReplay(data);
       } else {
-        const data = await get<ReplaySummary[]>('/api/replays', controller.signal);
+        const data = await get<ReplaySummary[]>(`/api/replays?scope=${scope}`, controller.signal);
         if (!controller.signal.aborted) setList(data);
       }
     };
     void load().catch((e: Error) => { if (!controller.signal.aborted) setError(e.message); })
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
-  }, [id, refresh]);
+  }, [id, refresh, scope, user?.username]);
+  const visible = scope === 'all' && player.trim()
+    ? list.filter((item) => item.participants.some((name) => name.toLowerCase().includes(player.trim().toLowerCase())))
+    : list;
   return <div className="page replays-page">
     <h1>Boss Replays</h1>
     <p>Watch recent shared encounters with the Great Bull. Fights are saved after the boss falls or resets.</p>
     <div className="replay-controls"><Link className="btn btn--ghost" to="/play">Return to game</Link>
-      {id ? <Link className="btn btn--ghost" to="/replays">All replays</Link> : <button className="btn btn--ghost" onClick={() => setRefresh((n) => n + 1)}>Refresh</button>}
+      {id ? <Link className="btn btn--ghost" to={listUrl}>Back to replays</Link> : <button className="btn btn--ghost" onClick={() => setRefresh((n) => n + 1)}>Refresh</button>}
     </div>
+    {!id && <div className="replay-controls">
+      <label>Show fights <select value={scope} onChange={(e) => {
+        setParams(e.target.value === 'all' ? { scope: 'all' } : {});
+      }}><option value="mine">My fights</option><option value="all">All players</option></select></label>
+      {scope === 'all' && <label>Filter by player <input type="search" maxLength={20} placeholder="Enter a username"
+        value={player} onChange={(e) => {
+          const next = new URLSearchParams({ scope: 'all' });
+          if (e.target.value) next.set('player', e.target.value);
+          setParams(next, { replace: true });
+        }} /></label>}
+      <span>{scope === 'mine' ? 'Encounters you participated in, including group fights.' : 'Browse shared encounters or search for a player.'}</span>
+    </div>}
     {loading && <p role="status">Loading replays…</p>}
     {error && <p role="alert">{error}</p>}
     {replay && <Viewer key={id} replay={replay} />}
-    {!id && !loading && !error && (list.length ? <div className="replay-list">{list.map((item) =>
-      <Link className="replay-card" key={item.id} to={`/replays?id=${item.id}`}>
+    {!id && !loading && !error && (visible.length ? <div className="replay-list">{visible.map((item) =>
+      <Link className="replay-card" key={item.id} to={`${listUrl}${listParams.size ? '&' : '?'}id=${item.id}`}>
         <strong>{item.bossName} · {outcomes[item.outcome]}</strong>
         <span>{new Date(item.startedAt).toLocaleString()} · {time(item.durationMs)}</span>
         <span>{item.participants.join(', ')}</span>
-      </Link>)} </div> : <p>No boss fights have been recorded yet. Challenge Cinderhorn, then return here once the encounter ends.</p>)}
+      </Link>)} </div> : <p>{scope === 'mine'
+        ? 'No saved fights include you yet. Challenge Cinderhorn, or choose All players to watch other encounters.'
+        : player.trim() ? 'No saved fights match that player. Try another username or clear the search.'
+        : 'No boss fights have been recorded yet. Challenge Cinderhorn, then return here once the encounter ends.'}</p>)}
   </div>;
 }

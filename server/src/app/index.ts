@@ -76,10 +76,16 @@ function requireXsrf(req: Request, res: Response, next: NextFunction): void {
 const stateChange = [rejectCrossOrigin, requireAuth, requireXsrf];
 
 // All signed-in players may spectate completed public-world encounters. No replay API writes game state.
-app.get('/api/replays', requireAuth, async (_req, res) => {
+app.get('/api/replays', requireAuth, async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
+  const scope = req.query.scope ?? 'mine';
+  if (scope !== 'mine' && scope !== 'all') {
+    res.status(400).json({ error: 'Choose your fights or all players.' }); return;
+  }
   const { rows } = await pool.query(`SELECT id::text, started_at AS "startedAt", duration_ms AS "durationMs",
-    outcome, boss_name AS "bossName", participants FROM boss_replays ORDER BY id DESC LIMIT 100`);
+    outcome, boss_name AS "bossName", participants FROM boss_replays
+    WHERE ($1::boolean OR participants ? $2)
+    ORDER BY id DESC LIMIT 100`, [scope === 'all', req.auth!.username]);
   res.json(rows);
 });
 app.get('/api/replays/:id', requireAuth, async (req, res) => {

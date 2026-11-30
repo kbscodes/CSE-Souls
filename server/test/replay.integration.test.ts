@@ -50,6 +50,8 @@ test('real multiplayer boss encounter is saved once and can be read without chan
     const clients = [await join(), await join()];
     try {
       const before = await (await clients[0].request('/api/replays')).json() as ReplaySummary[];
+      assert.deepEqual(before, [], 'a new account does not inherit other players recordings');
+      assert.equal((await clients[0].request('/api/replays?scope=invalid')).status, 400);
       await Promise.all(clients.map(async (client) => {
         for (const [x, z] of [[-6,175],[-24,173],[-46,168],[-70,166],[-94,163],[-112,161],[-127,160],[-138,160]]) {
           const end = Date.now() + 20000;
@@ -74,6 +76,11 @@ test('real multiplayer boss encounter is saved once and can be read without chan
         found = list.find((r) => !before.some((old) => old.id === r.id) && clients.every((c) => r.participants.includes(c.username)));
       }
       assert.ok(found, 'one shared replay includes both players');
+      const all = await (await clients[0].request('/api/replays?scope=all')).json() as ReplaySummary[];
+      assert.ok(all.some((r) => r.id === found!.id), 'all players includes the shared encounter');
+      const teammate = await (await clients[1].request('/api/replays')).json() as ReplaySummary[];
+      assert.ok(teammate.some((r) => r.id === found!.id), 'the same fight belongs in both participants lists');
+      assert.ok(teammate.every((r) => r.participants.includes(clients[1].username)));
       const profile = await (await clients[0].request('/api/profile')).json();
       const data = await (await clients[0].request(`/api/replays/${found.id}`)).json() as BossReplay;
       assert.ok(data.frames.length > 10);
