@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { ARENA_FIGHT, ARENA_FOG, gateAcross, gateAlong } from '../../../shared/arena';
 import { BOSS_EPITHET, BOSS_MOVES, BOSS_STANCE, BossShotForm, VICTORY_DETAIL, VICTORY_TITLE, bossMoveName, inCritWindow, type BossMoveName } from '../../../shared/boss';
 import { findClass, STAT_INFO, type StatKey } from '../../../shared/classes';
-import { CRITICAL_IMPACT_AT, CRITICAL_SECONDS, INTERACT_RANGE, WEAPON_STYLES, chargeShare, heavyById, heavyHasImpactFrames, weaponFor, type WeaponStats, type WeaponStyle } from '../../../shared/combat';
+import { CRITICAL_IMPACT_AT, CRITICAL_SECONDS, INTERACT_RANGE, WEAPON_STYLES, chargeShare, HeavyId, weaponFor, type WeaponStats, type WeaponStyle } from '../../../shared/combat';
 import { CREATURES } from '../../../shared/creatures';
 import { findGrace, GRACE_REST_RANGE, TRAVEL_BLOCK_TEXT, travelBlock, type TravelBlock } from '../../../shared/graces';
 import { BOSS_GRACE_ID, FOG_GATE } from '../../../shared/layout';
@@ -19,7 +19,6 @@ import { FogGateView, fogPrompt } from './fogGate';
 import { AWAKEN_IMPACT_FRAMES } from './fx/bossAwaken';
 import { CameraFx } from './fx/camera';
 import type { HeavyView } from './fx/heavy';
-import { heavyImpactFrames } from './fx/heavyImpact';
 import { CriticalFx, criticalFamily, type CriticalFamily } from './fx/critical';
 import { GameFx } from './fx/effects';
 import { FootTrail, landHit, takeHit, type FeelParts, type MoveKind } from './fx/feel';
@@ -628,8 +627,8 @@ export class GameClient {
   private heavyQueued = false;
   private heavyBuffer = 0;
   private rightHeld = false;
-  /** Your attackCount at your last heavy's first impact frame, so each heavy gets at most one. */
-  private heavyImpactCount = -1;
+  /** Your attackCount at your last heavy's first hit, so each heavy gets one hit-stop and shake at most. */
+  private heavyFeelCount = -1;
   /** When the mist last played its seal sound (performance.now ms). */
   private sealHeardAt = -Infinity;
   /** Settings the frame loop reads (applied live from settings.ts). */
@@ -970,7 +969,7 @@ export class GameClient {
     this.bossReturn = null;
     this.recentering = false;
     this.lockCamera.reset();
-    this.heavyImpactCount = -1;
+    this.heavyFeelCount = -1;
     this.endStun();
     for (const id of [...this.avatars.keys()]) this.removeAvatar(id);
     for (const player of players) this.addAvatar(player);
@@ -1997,31 +1996,18 @@ export class GameClient {
   }
 
   /**
-   * A 'hit' from a heavy: its sparks and glyphs for everyone, and for your own heavy the first time it connects,
-   * the dithered impact frames (the strongest heavies) or a short hit-stop.
+   * A 'hit' from a heavy: its magic burst for everyone, and for your own heavy the first time it connects, a very
+   * short hit-stop and a small shake (scaled by the Screen shake setting).
    */
   private onHeavyHit(event: Extract<GameEvent, { k: 'hit' }>, height: number, mine: boolean): void {
     this.fx.heavy.hit(event, height, mine);
     if (!mine || event.hv === undefined) return;
     const count = this.connection.state?.attackCount ?? -1;
-    if (count === this.heavyImpactCount) return;
-    this.heavyImpactCount = count;
-    const heavy = heavyById(event.hv);
-    const full = event.fc === 1;
-    const frames = heavy && heavyHasImpactFrames(heavy, full ? 1 : 0) ? heavyImpactFrames(event.hv, full) : null;
-    if (frames && !this.inMyCritical) {
-      this.critSpot.x = event.x;
-      this.critSpot.y = height;
-      this.critSpot.z = event.z;
-      if (!ImpactSequencer.screenFocus(this.critSpot, this.camera, this.impactFocus)) {
-        this.impactFocus.x = 0.5;
-        this.impactFocus.y = 0.5;
-      }
-      this.psx.impact.play(frames.frames, { focus: this.impactFocus, accent: frames.accent });
-      this.cameraFx.hitstop(0.09);
-    } else {
-      this.cameraFx.hitstop(0.07);
-    }
+    if (count === this.heavyFeelCount) return;
+    this.heavyFeelCount = count;
+    const strong = event.fc === 1 || event.hv === HeavyId.CrescentBit;
+    this.cameraFx.hitstop(strong ? 0.07 : 0.055);
+    this.cameraFx.shake(strong ? 0.24 : 0.15);
   }
 
   /** A boss move that shakes the ground. Everyone near feels it, less the further away they are. */

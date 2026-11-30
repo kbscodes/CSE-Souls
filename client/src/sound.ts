@@ -257,8 +257,10 @@ const AWAKEN_FALL_LEAD = 3.6;
 export type PreloadGroup = keyof typeof PRELOAD_GROUPS;
 
 /*
- * The boss music: four layers of one 16-bar loop at 150 BPM (low, main, high, and p2 for phase two) plus four
- * one-shots, all original and synthesized by tools/build-boss-theme.py. The loop numbers and file names come from
+ * The boss music: four layers of one 12-bar loop at 114 BPM (low, main, high, and p2 for phase two) plus four
+ * one-shots, made from "Five Armies" by Kevin MacLeod (CC BY 4.0) by tools/build-boss-music-five-armies.py. Low and
+ * main are the track's climax split at 160 Hz; high adds war drums and p2 adds snare rolls, sub booms and a choir
+ * on top, so phase two is louder and brighter. The loop numbers and file names come from
  * public/audio/music/boss/boss-music.json (fetched once, at the first boss preload or fight); the constants below
  * match the shipped files and are used if the json can't be read.
  */
@@ -289,10 +291,10 @@ const BOSS_DEFAULT_FILES: Record<(typeof BOSS_KEYS)[number], string> = {
 };
 const BOSS_DEFAULT: BossTrack = {
   loopStart: 0.5,
-  loopEnd: 26.1,
-  bar: 1.6,
+  loopEnd: 25.763152,
+  bar: 2.105263,
   firstBeat: 0,
-  introHitAt: 3.3,
+  introHitAt: 4.310522,
   urls: BOSS_KEYS.map((key) => BOSS_DIR + BOSS_DEFAULT_FILES[key]),
 };
 /** A plain file name next to the json, nothing that could point elsewhere. */

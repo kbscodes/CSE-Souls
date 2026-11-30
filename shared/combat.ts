@@ -129,9 +129,6 @@ export type HeavyIdValue = (typeof HeavyId)[keyof typeof HeavyId];
  */
 export type HeavyKind = 'burst' | 'wave' | 'pierce' | 'beam' | 'volley';
 
-/** When the attacker's own screen gets dithered impact frames for this heavy's hit. Everyone else gets a hit-stop at most. */
-export type HeavyImpact = 'always' | 'charged' | 'never';
-
 interface HeavyBase {
   id: HeavyIdValue;
   /** Its name in the controls list, the lab and the README. Original names only. */
@@ -160,7 +157,6 @@ interface HeavyBase {
   /** Stagger (and the boss's stance) as a multiple of staggerPower(weapon, stats), uncharged and fully charged. */
   stagger: number;
   chargedStagger: number;
-  impact: HeavyImpact;
 }
 
 /** A blast round a point ahead along the facing: the hammer's slam (ahead 2.2), the quarterstaff's spin (ahead 0). */
@@ -220,35 +216,35 @@ export const HEAVIES: readonly HeavyAttack[] = [
     id: HeavyId.Bitquake, name: 'Bitquake', kind: 'burst',
     windupSeconds: 0.55, chargeSeconds: 1, releaseSeconds: 0.22, recoverSeconds: 0.8,
     staminaCost: 34, magicCost: 12, moveMultiplier: 0.15,
-    damage: 1.6, chargedDamage: 2.3, stagger: 1.8, chargedStagger: 2.6, impact: 'charged',
+    damage: 1.6, chargedDamage: 2.3, stagger: 1.8, chargedStagger: 2.6,
     ahead: 2.2, radius: 3.4, chargedRadius: 4.4, maxTargets: 6, chargedMaxTargets: 8,
   },
   {
     id: HeavyId.CrescentBit, name: 'Crescent Bit', kind: 'wave',
     windupSeconds: 0.4, chargeSeconds: 0.7, releaseSeconds: 0.12, recoverSeconds: 0.5,
     staminaCost: 20, magicCost: 22, moveMultiplier: 0.2,
-    damage: 2, chargedDamage: 2.8, stagger: 4, chargedStagger: 5.5, impact: 'always',
+    damage: 2, chargedDamage: 2.8, stagger: 4, chargedStagger: 5.5,
     speed: 26, range: 14, chargedRange: 16, width: 4.5, chargedWidth: 6, maxTargets: 10, chargedMaxTargets: 12,
   },
   {
     id: HeavyId.PiercingBit, name: 'Piercing Bit', kind: 'pierce',
     windupSeconds: 0.5, chargeSeconds: 1, releaseSeconds: 0.08, recoverSeconds: 0.45,
     staminaCost: 16, magicCost: 16, moveMultiplier: 0.35,
-    damage: 1.8, chargedDamage: 2.7, stagger: 4, chargedStagger: 7, impact: 'charged',
+    damage: 1.8, chargedDamage: 2.7, stagger: 4, chargedStagger: 7,
     speed: 55, range: 48, chargedRange: 48, width: 1, chargedWidth: 1.5, maxTargets: 4, chargedMaxTargets: 6,
   },
   {
     id: HeavyId.BinaryLance, name: 'Binary Lance', kind: 'beam',
     windupSeconds: 0.6, chargeSeconds: 1, releaseSeconds: 0.15, recoverSeconds: 0.75,
     staminaCost: 12, magicCost: 45, moveMultiplier: 0.15,
-    damage: 1.25, chargedDamage: 1.9, stagger: 1.6, chargedStagger: 2.4, impact: 'never',
+    damage: 1.25, chargedDamage: 1.9, stagger: 1.6, chargedStagger: 2.4,
     length: 18, chargedLength: 24, width: 2.2, chargedWidth: 3, maxTargets: 8, chargedMaxTargets: 10,
   },
   {
     id: HeavyId.BitSwarm, name: 'Bit Swarm', kind: 'volley',
     windupSeconds: 0.35, chargeSeconds: 0.8, releaseSeconds: 0.1, recoverSeconds: 0.4,
     staminaCost: 10, magicCost: 26, moveMultiplier: 0.4,
-    damage: 0.85, chargedDamage: 1.1, stagger: 1.2, chargedStagger: 1.6, impact: 'never',
+    damage: 0.85, chargedDamage: 1.1, stagger: 1.2, chargedStagger: 1.6,
     bolts: 5, chargedBolts: 7, spreadDegrees: 14,
     shot: { speed: 22, range: 30, splash: 0, maxTargets: 1, homing: { turnDegreesPerSecond: 150, coneDegrees: 100, acquireRange: 26 } },
   },
@@ -256,7 +252,7 @@ export const HEAVIES: readonly HeavyAttack[] = [
     id: HeavyId.CipherWhirl, name: 'Cipher Whirl', kind: 'burst',
     windupSeconds: 0.4, chargeSeconds: 0.8, releaseSeconds: 0.18, recoverSeconds: 0.55,
     staminaCost: 16, magicCost: 28, moveMultiplier: 0.2,
-    damage: 1.5, chargedDamage: 2.2, stagger: 1.8, chargedStagger: 2.6, impact: 'never',
+    damage: 1.5, chargedDamage: 2.2, stagger: 1.8, chargedStagger: 2.6,
     ahead: 0, radius: 3.8, chargedRadius: 5, maxTargets: 6, chargedMaxTargets: 9,
   },
 ];
@@ -306,11 +302,6 @@ export function heavyStagger(heavy: HeavyAttack, basePower: number, share: numbe
 export function heavyShares(heavy: HeavyAttack): { hold: number; hit: number } {
   const total = heavy.windupSeconds + heavy.releaseSeconds + heavy.recoverSeconds;
   return { hold: heavy.windupSeconds / total, hit: (heavy.windupSeconds + heavy.releaseSeconds) / total };
-}
-
-/** True when the attacker's own hit with this heavy gets dithered impact frames. */
-export function heavyHasImpactFrames(heavy: HeavyAttack, share: number): boolean {
-  return heavy.impact === 'always' || (heavy.impact === 'charged' && isFullCharge(share));
 }
 
 /**

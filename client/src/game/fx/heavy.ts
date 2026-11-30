@@ -6,6 +6,7 @@ import { HEAVY_NONE, heavyProgress, type Derived, type HeavyProgress, type Heavy
 import { sound, type GameSoundOptions, type LoopHandle } from '../../sound';
 import { ATLAS, type AtlasSprite } from './atlas';
 import type { LightAt } from './boss';
+import { HeavyBurst, type BurstHit } from './heavyBurst';
 import {
   ArcBank, BEAM_BINARY, BEAM_COLUMN, BEAM_LANCE, BeamBank, DISC_CIRCLE, DISC_CRACKS, DISC_HALO, DISC_RUNES, DISC_SHOCK,
   GroundBank,
@@ -15,10 +16,11 @@ import { FACE_CAMERA, FACE_DIGIT_TINT, FACE_GROUND, FACE_VELOCITY, MOVE_ORBIT, t
 /*
  * Heavy attacks (SPEC2.md sections 3.7 and 3.7a): the windup glow on the weapon, the charge building round the
  * player, the flare at full charge, the release, the katana's flying crescent wave, the bow's piercing lance and the
- * heavy hit sparks. Bright, layered binary light: the katana and the bow are the most mystical, the hammer is
- * grounded magic (shockwaves, cracks, a ring of runes, a dimmer ember glow), the staffs cast big binary spells.
+ * magic burst where a heavy hits (heavyBurst.ts). Bright, layered binary light: the katana and the bow are the most
+ * mystical, the hammer is grounded magic (shockwaves, cracks, a ring of runes, a dimmer ember glow), the staffs cast
+ * big binary spells.
  *
- * Budget: all of it is three instanced draw calls (heavyParts.ts) plus the shared particle pool, at most about 200
+ * Budget: all of it is three instanced draw calls (heavyParts.ts) plus two for the hit bursts and the shared particle pool, at most about 200
  * particles per heavy, at most MAX_DRAWN heavies drawn at once (the oldest ends first), the fixed lights through
  * lightAt, and nothing allocated per frame.
  */
@@ -168,6 +170,8 @@ export class HeavyFx {
   private readonly arcs: ArcBank;
   private readonly discs: GroundBank;
   private readonly beams: BeamBank;
+  private readonly burst: HeavyBurst;
+  private readonly burstHit: BurstHit = { h: 0, x: 0, y: 0, z: 0, dirYaw: 0, strong: false, mine: false, kill: false };
   private readonly records: Rec[] = [];
   private readonly byId = new Map<number, Rec>();
   private readonly shots: Shot[] = [];
@@ -195,6 +199,7 @@ export class HeavyFx {
     this.discs = new GroundBank(72, digits);
     this.beams = new BeamBank(24, digits);
     scene.add(this.arcs.mesh, this.discs.mesh, this.beams.mesh);
+    this.burst = new HeavyBurst(scene, camera, pool, lightAt, digits);
     for (let i = 0; i < MAX_RECORDS; i += 1) {
       this.records.push({
         id: -1, used: false, mine: false, running: false, muted: false, heavyId: -1, stage: '', startedAt: 0, seen: 0, prevAttack: 0,
@@ -375,7 +380,10 @@ export class HeavyFx {
     return false;
   }
 
-  /** A 'hit' with hv: heavy hit sparks, glyph shards and the heavyImpact sound. y is the hit height. */
+  /**
+   * A 'hit' with hv: the magic burst at the hit point (heavyBurst.ts), the heavyImpact sound and, for the katana and
+   * the bow, a cut of light through the target. y is the hit height.
+   */
   hit(event: HitEvent, y: number, mine: boolean): void {
     const h = event.hv;
     if (h === undefined || !heavyById(h)) return;
@@ -384,63 +392,29 @@ export class HeavyFx {
     const z = event.z;
     const rec = this.byId.get(event.by);
     const dirYaw = rec ? Math.atan2(x - rec.x, z - rec.z) : rand(0, TAU);
-    const dirX = Math.sin(dirYaw);
-    const dirZ = Math.cos(dirYaw);
-    const power = (full ? 1.4 : 1) * (mine ? 1.15 : 1) * (event.kill ? 1.25 : 1);
-    const scale = this.scaleAt(x, y, z);
     this.at.x = x;
     this.at.z = z;
     sound.heavyImpact(h, this.at, full);
 
-    // A white flash a couple of frames long, and a wider tinted bloom under it.
-    this.glow(x, y, z, 0.55 * power, 0.95 * power, 0.07, 1, HOT[h], MID[h]);
-    this.glow(x, y, z, 1.1 * power, 1.8 * power, 0.2, 0.32, MID[h], DEEP[h]);
-    if (mine || full) this.lightAt(x, y, z, LIGHTS[h], 5 + 3 * power, 10);
+    const b = this.burstHit;
+    b.h = h;
+    b.x = x;
+    b.y = y;
+    b.z = z;
+    b.dirYaw = dirYaw;
+    b.strong = full || h === HeavyId.CrescentBit;
+    b.mine = mine;
+    b.kill = event.kill === 1;
+    this.burst.play(b);
 
-    const s = this.pool.reset();
-    s.face = FACE_VELOCITY;
-    s.sprite = SPRITE.streak;
-    s.additive = 1;
-    s.ignoreFog = true;
-    s.minPixels = 1;
-    s.fadeOut = 0.4;
-    s.gravity = 6;
-    s.drag = 2.4;
-    const sparks = this.count(16 * power, scale);
-    for (let i = 0; i < sparks; i += 1) {
-      const angle = dirYaw + rand(-1.1, 1.1);
-      const speed = rand(4, 10) * power;
-      s.x = x; s.y = y; s.z = z;
-      s.vx = Math.sin(angle) * speed;
-      s.vz = Math.cos(angle) * speed;
-      s.vy = rand(-1, 4);
-      s.size = rand(0.035, 0.06);
-      s.endSize = s.size * 0.5;
-      s.aspect = rand(6, 11);
-      s.life = rand(0.22, 0.5);
-      paint(s, HOT[h], MID[h]);
-      this.pool.emit();
-    }
-    // Shards of 0s and 1s bursting off the blow.
-    const shards = this.count(18 * power, scale);
-    for (let i = 0; i < shards; i += 1) {
-      const angle = rand(0, TAU);
-      const up = rand(-0.3, 0.95);
-      const flat = Math.sqrt(1 - up * up);
-      const speed = rand(1.8, 5) * power;
-      this.digit(x, y, z, Math.cos(angle) * flat * speed + dirX * 1.5, up * speed, Math.sin(angle) * flat * speed + dirZ * 1.5,
-        rand(0.45, 0.9), rand(0.08, 0.12) * (full ? 1.2 : 1), h, 3, 2.2, i % 3 === 0);
-    }
     if (h === HeavyId.CrescentBit || h === HeavyId.PiercingBit) {
-      // A cut of light through the target, layered on the ordinary hit.
+      const dirX = Math.sin(dirYaw);
+      const dirZ = Math.cos(dirYaw);
+      const power = (full ? 1.4 : 1) * (mine ? 1.15 : 1);
       const slash = this.arcs.add(false, 0.2, 0.06, 0, 0, x - dirX * 1.1, y, z - dirZ * 1.1, dirYaw + rand(-0.4, 0.4));
       this.arcs.shape(slash, 1.1, 0.85, 0.32, 0.4);
       this.arcs.motion(slash, rand(-1.1, 1.1), Math.random() < 0.5 ? 0.05 : -0.05, 0, 0);
       this.arcs.look(slash, h, 1.3 * power, rand(0, 100), 0.6);
-    } else if (h === HeavyId.Bitquake) {
-      this.discs.add(false, DISC_SHOCK, h, 0.8, 0.32, 0.1, 0, 0, x, this.groundY + 0.07, z, 0, 0, 0.2, 1.6 * power, 0, 0);
-    } else {
-      this.discs.add(false, DISC_SHOCK, h, 0.9, 0.28, 0.08, 0, 0, x, y, z, dirYaw, Math.PI / 2, 0.15, 1.1 * power, 0, 3);
     }
   }
 
@@ -464,6 +438,8 @@ export class HeavyFx {
     this.arcs.update(this.clock);
     this.discs.update(this.clock);
     this.beams.update(this.clock);
+    this.burst.groundY = this.groundY;
+    this.burst.update(seconds);
   }
 
   dispose(): void {
@@ -475,6 +451,7 @@ export class HeavyFx {
     this.arcs.dispose();
     this.discs.dispose();
     this.beams.dispose();
+    this.burst.dispose();
     this.byId.clear();
   }
 
