@@ -4,7 +4,7 @@ A cooperative dark fantasy RPG played in the browser. CSE 312 team project at th
 
 **Team:** Tabshir Khandaker, Kristian Schuchman and Ryan Chan.
 
-**Deployed app:** _add the link here once it is deployed (required for Objective 1)._
+**Deployed app:** <https://csesouls.rocks>
 
 ## Run it
 
@@ -18,21 +18,17 @@ Plain `docker compose up` reuses images it has already built. After pulling or c
 
 ## Project status
 
-The game is in active development, and the project deadline is December 1, 2026.
+The game is a small playable demo: a spawn clearing, woods all around, and one straight path to the arena of Hartlof The Bull.
 
 | Area | State |
 |---|---|
-| Accounts, profiles, avatars, leaderboard, achievements pages | Working and tested |
-| Separate auth service, deployment config, security hardening | Working and tested locally. Not deployed yet. |
-| Character creation and multiplayer movement | Working and tested |
-| Website art | Working |
-| Combat, creatures, chests, Binary Dust, potions, death and respawn | Server code written. Being finished and tested. |
-| Forest, castle and the rest of the map | Being finished. Not connected to the game yet. |
-| Hit effects, camera effects, VHS filter, combat sounds | Being finished. Not connected to the game yet. |
-| Full-body attack animations for all 12 weapons | Being finished |
-| Hartlof The Bull: moves, stance break, critical hits, the awakening, impact frames, layered boss music | Built. Server tests written; the fight has not been played through or listened to yet. |
-| Heavy attacks, ten save slots with delete, map travel from anywhere, Settings, server-side sessions | Built. Not played through yet. |
-| Village, graveyard, enemies other than animals, weapon loot, the final boss | Not started |
+| Accounts, profiles, avatars, leaderboard, achievements pages | Working |
+| Separate auth service, server-side sessions, security hardening | Working, deployed at <https://csesouls.rocks> |
+| Character creation, multiplayer movement, combat, death and respawn | Working |
+| The woods map, Binary Graces, map travel from anywhere outside fights | Working |
+| Light and heavy attacks for every weapon, effects, impact frames, sounds | Working |
+| Fog gate, arena fight that scales with the number of players, Hartlof The Bull and its awakening | Working |
+| Ten save slots with delete, Level Up at graces, Settings | Working |
 
 ## What exists now
 
@@ -225,13 +221,18 @@ Later renewals can use the running server:
 sudo certbot renew --webroot -w ./certbot/www --deploy-hook "docker compose -f compose.yml -f compose.prod.yml --env-file .env.prod exec nginx nginx -s reload"
 ```
 
-## Objective 4 (draft)
+## Objective 4
 
-_This section is a draft. We recommend confirming with course staff that these features qualify before relying on it._
+**Category: Systems and Networking. Feature: game netcode**, made up of client-side prediction, server reconciliation and interpolation.
 
-**Planned feature: netcode**, made up of client-side prediction, server reconciliation and interpolation. The spec lists this as an example under Systems and Networking. Player movement already uses it; see [What exists now](#what-exists-now).
+- **Server authority.** The server runs the game at 30 ticks a second and sends snapshots 15 times a second. It alone decides positions, hits, damage and the boss.
+- **Client-side prediction.** The browser runs the same movement and combat code as the server (`shared/sim.ts`, `stepPlayer`), so your own character responds instantly instead of waiting a round trip.
+- **Server reconciliation.** Every input is numbered. When a snapshot arrives, the client drops the inputs the server has already applied and replays the rest from the server's position, so a wrong guess is corrected smoothly instead of snapping.
+- **Interpolation.** Other players and the boss are drawn a little in the past, between two received snapshots, so they move smoothly even though snapshots arrive only 15 times a second.
 
-**Also planned: WebGL rendering with custom PS1 shaders**, under Graphics and Interaction. Rendering uses Three.js on top of WebGL. The custom parts are the dither pass, the vertex snapping and the sky shader, in `client/src/game/psxRenderer.ts` and `client/src/game/world.ts`.
+It powers the Objective 3 feature directly: dodging the boss's attacks, rolling through hits and fighting next to other players only works because your own movement feels instant while everyone stays in sync.
+
+**Also: WebGL rendering with custom PS1 shaders** (Graphics and Interaction): the dither pass, vertex snapping, impact frames and the sky shader, in `client/src/game/psxRenderer.ts`, `client/src/game/impactFrames.ts` and `client/src/game/world.ts`.
 
 To see the netcode, log in with two accounts in separate browsers and open `/play` in both.
 
