@@ -211,7 +211,51 @@ Later renewals can use the running server:
 sudo certbot renew --webroot -w ./certbot/www --deploy-hook "docker compose -f compose.yml -f compose.prod.yml --env-file .env.prod exec nginx nginx -s reload"
 ```
 
-## Objective 4 (draft)
+## Objective 4
+
+### Boss fight replays (Databases and Data)
+
+The Great Bull's shared encounter is recorded automatically when it engages a player. When it dies or
+resets after everyone leaves or falls, the server saves one recording for the whole encounter. Open
+**Replays** in the navigation (`/replays`) to select a recording, orbit/pan/zoom the spectator camera,
+pause, seek backward or forward, and play at 0.25x, 0.5x, 1x or 2x speed. Any logged-in player can watch
+these public-world encounters. Fights from before this feature was installed cannot be recovered.
+
+This implements temporal recording and reconstruction, beyond ordinary CRUD: the authoritative
+30 Hz simulation is sampled at 10 Hz, while combat events are timestamped every tick so events between
+snapshots are retained. Participants within 65 meters of the arena have their appearance and stats
+copied at first observation; later account changes do not rewrite old characters. Full snapshots allow
+binary-search seeking without replaying all previous inputs. Playback interpolates positions and angles
+and derives temporary effects from recording time, so seeking backward clears later effects. It never
+opens a gameplay WebSocket or changes live health, rewards, or progress.
+
+`shared/replay.ts` defines the versioned format and timeline search. `replayRecorder.ts` observes
+encounter boundaries; `replayStore.ts` writes metadata and chunks of 100 snapshots with their events in
+one PostgreSQL transaction. Migration `005_boss_replays.sql` adds the tables automatically. The GET
+endpoints `/api/replays` and `/api/replays/:id` require the existing verified JWT. Completed recordings
+persist in the database volume across container restarts. Recordings stop at 15 minutes or approximately
+16 MiB of serialized in-memory data, and the latest 100 recordings are retained. A limit ends recording,
+not the live fight. Save failures are logged and do not stop the simulation.
+
+The viewer reuses the world and character assets in a separate scene. It reconstructs positions, health,
+player actions, and a combat event timeline; it is not a screen recording. Boss animation, warning shapes,
+and projectile effects are simplified (including straight visual paths for homing shots). The original
+camera, audio, cinematic effects and exact animation poses are not recorded. Scenery uses the current
+map, with a warning when its version differs. An unfinished encounter is held in memory and is lost if
+the app restarts; a completed recording whose database write fails is also lost.
+
+**Demo:** start with `docker compose up --build`; enter `/play`, follow the westbound trail from
+Pilgrim's Rest to Cinderhorn, and fight. Defeat it, or leave/disconnect and allow about six seconds for
+the boss to reset. Open `/replays` and refresh. Select the encounter, pause, scrub backward, and change
+speed. With two accounts in the arena, verify both are in the same recording. Restart the containers
+and reopen the saved replay to demonstrate persistence.
+
+**Automated checks:** from `server`, run `node --import tsx --test test/replay.test.ts test/world.test.ts`.
+The opt-in live test creates two accounts and walks them through an actual encounter (about a minute):
+in PowerShell, run `$env:RUN_REPLAY_INTEGRATION="1"` followed by
+`node --import tsx --test test/replay.integration.test.ts` with the Docker stack running.
+
+### Existing netcode and graphics work
 
 _This section is a draft. We recommend confirming with course staff that these features qualify before relying on it._
 

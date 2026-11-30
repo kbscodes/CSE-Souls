@@ -1541,6 +1541,11 @@ export class World {
     this.events.push({ text: JSON.stringify(event), x, z, about, order: this.eventCount, tick: this.tickNumber });
   }
 
+  /** A separate observer gets only this tick's events, without consuming client event cursors. */
+  replayEvents(): GameEvent[] {
+    return this.events.filter((event) => event.tick === this.tickNumber).map((event) => JSON.parse(event.text) as GameEvent);
+  }
+
   /** Call before a round of snapshotFor: what's the same for everyone is built only once. */
   beginSnapshots(): void {
     this.snapshotStamp += 1;

@@ -75,6 +75,25 @@ function requireXsrf(req: Request, res: Response, next: NextFunction): void {
 
 const stateChange = [rejectCrossOrigin, requireAuth, requireXsrf];
 
+// All signed-in players may spectate completed public-world encounters. No replay API writes game state.
+app.get('/api/replays', requireAuth, async (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const { rows } = await pool.query(`SELECT id::text, started_at AS "startedAt", duration_ms AS "durationMs",
+    outcome, boss_name AS "bossName", participants FROM boss_replays ORDER BY id DESC LIMIT 100`);
+  res.json(rows);
+});
+app.get('/api/replays/:id', requireAuth, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  if (!/^[1-9][0-9]{0,17}$/.test(String(req.params.id))) {
+    res.status(400).json({ error: 'Invalid replay id.' }); return;
+  }
+  // One SQL statement gives a consistent view even while retention removes an old recording.
+  const { rows } = await pool.query(`SELECT r.header, c.data FROM boss_replays r
+    JOIN boss_replay_chunks c ON c.replay_id = r.id WHERE r.id = $1 ORDER BY c.chunk_index`, [req.params.id]);
+  if (!rows.length) { res.status(404).json({ error: 'This replay is no longer available.' }); return; }
+  res.json({ ...rows[0].header, frames: rows.flatMap((r) => r.data.frames), events: rows.flatMap((r) => r.data.events) });
+});
+
 interface AchievementRow {
   id: string;
   name: string;

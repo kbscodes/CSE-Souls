@@ -85,6 +85,7 @@ const LINKS = [
   { to: '/', label: 'Home', end: true },
   { to: '/play', label: 'Play' },
   { to: '/leaderboard', label: 'Leaderboard' },
+  { to: '/replays', label: 'Replays' },
   { to: '/achievements', label: 'Achievements' },
 ];
 

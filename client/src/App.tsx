@@ -14,6 +14,7 @@ import { useSession } from './session';
 // Three.js is large, so it only downloads when someone actually opens the game.
 const GamePage = lazy(() => import('./pages/GamePage'));
 const CreatePage = lazy(() => import('./pages/CreatePage'));
+const ReplaysPage = lazy(() => import('./pages/ReplaysPage'));
 
 const LOADING = <div className="page-loading" role="status">Loading…</div>;
 
@@ -36,6 +37,7 @@ export function App() {
           <Route path="login" element={<LoginPage />} />
           <Route path="register" element={<RegisterPage />} />
           <Route path="leaderboard" element={<LeaderboardPage />} />
+          <Route path="replays" element={<RequireLogin><ReplaysPage /></RequireLogin>} />
           <Route path="achievements" element={<AchievementsPage />} />
           <Route path="players/:username" element={<PlayerPage />} />
           <Route path="credits" element={<CreditsPage />} />

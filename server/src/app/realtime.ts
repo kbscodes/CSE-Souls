@@ -20,6 +20,10 @@ import { avatarUrl } from './avatars.js';
 import { parseAction, parseInput, withLoadTestCreatures, World, type WorldPlayer } from './combat.js';
 import { Mode } from './creatures.js';
 import { ProgressStore } from './progress.js';
+import { ReplayRecorder } from './replayRecorder.js';
+import { saveReplay } from './replayStore.js';
+import { BOSS_ARENA } from '../../../shared/boss.js';
+import { CREATURE_BY_ID } from '../../../shared/creatures.js';
 
 const HEARTBEAT_MS = 25_000;
 const MAX_MESSAGE_BYTES = 1024;
@@ -203,9 +207,33 @@ function leaveWorld(connection: Connection): void {
 
 /** The last tick's split, so the log can show which part is slow. */
 let lastSendMs = 0;
+const bossKind = CREATURE_BY_ID.get('bull_boss')!.kind;
+const replayRecorder = new ReplayRecorder({
+  mapVersion: MAP.version, bossName: bossKind.name, maxHealth: bossKind.health, arena: BOSS_ARENA,
+}, (replay) => { void saveReplay(replay); });
+
+function recordBossFight(): void {
+  const boss = world.field.bosses[0];
+  if (!boss) return;
+  const nearby = world.players.filter((p) => Math.hypot(p.state.x - BOSS_ARENA.x, p.state.z - BOSS_ARENA.z) <= 65);
+  const ids = new Set(nearby.map((p) => p.id));
+  replayRecorder.observe({
+    tick: world.tickNumber, engaged: boss.boss?.engaged ?? false, alive: boss.alive,
+    participants: nearby.map((p) => p.info),
+    frame: {
+      players: nearby.map((p) => packSnapshot(p.id, p.state)),
+      boss: [boss.id, boss.kindIndex, boss.x, boss.z, boss.yaw, boss.visual, boss.alive ? Math.ceil(boss.health / boss.kind.health * 100) : 0],
+      hp: boss.health, stance: boss.boss?.stance ?? 0,
+    },
+    events: world.replayEvents().filter((e) =>
+      ('c' in e && e.c === boss.id) || ('by' in e && ids.has(e.by)) || ('v' in e && ids.has(e.v)) ||
+      ('x' in e && 'z' in e && Math.hypot(e.x - BOSS_ARENA.x, e.z - BOSS_ARENA.z) <= 65)),
+  });
+}
 
 function tick(): void {
   world.tick();
+  recordBossFight();
   const sendStart = performance.now();
   world.beginSnapshots();
   // Everyone gets a snapshot every other tick, but half on each, so no one tick does all the sending.
