@@ -223,6 +223,7 @@ sudo certbot renew --webroot -w ./certbot/www --deploy-hook "docker compose -f c
 
 ## Objective 4
 <<<<<<< HEAD
+<<<<<<< HEAD
 
 ### Boss fight replays (Databases and Data)
 
@@ -283,6 +284,16 @@ in PowerShell, run `$env:RUN_REPLAY_INTEGRATION="1"` followed by
 - **Server reconciliation.** Every input is numbered. When a snapshot arrives, the client drops the inputs the server has already applied and replays the rest from the server's position, so a wrong guess is corrected smoothly instead of snapping.
 - **Interpolation.** Other players and the boss are drawn a little in the past, between two received snapshots, so they move smoothly even though snapshots arrive only 15 times a second.
 
+=======
+
+**Category: Systems and Networking. Feature: game netcode**, made up of client-side prediction, server reconciliation and interpolation.
+
+- **Server authority.** The server runs the game at 30 ticks a second and sends snapshots 15 times a second. It alone decides positions, hits, damage and the boss.
+- **Client-side prediction.** The browser runs the same movement and combat code as the server (`shared/sim.ts`, `stepPlayer`), so your own character responds instantly instead of waiting a round trip.
+- **Server reconciliation.** Every input is numbered. When a snapshot arrives, the client drops the inputs the server has already applied and replays the rest from the server's position, so a wrong guess is corrected smoothly instead of snapping.
+- **Interpolation.** Other players and the boss are drawn a little in the past, between two received snapshots, so they move smoothly even though snapshots arrive only 15 times a second.
+
+>>>>>>> origin/main
 It powers the Objective 3 feature directly: dodging the boss's attacks, rolling through hits and fighting next to other players only works because your own movement feels instant while everyone stays in sync.
 
 **Also: WebGL rendering with custom PS1 shaders** (Graphics and Interaction): the dither pass, vertex snapping, impact frames and the sky shader, in `client/src/game/psxRenderer.ts`, `client/src/game/impactFrames.ts` and `client/src/game/world.ts`.

@@ -275,12 +275,15 @@ export type GameEvent =
   | { k: 'critHit'; by: number; c: number; x: number; z: number; dmg: number; kill: 0 | 1 }
   /** Boss c got up: its stun is over. */
   | { k: 'bossRise'; c: number }
+  | { k: 'duelHit'; v: number; x: number; z: number; yaw: number; dmg: number }
   | { k: 'death'; v: number }
   | { k: 'respawn'; v: number }
   | { k: 'drink'; v: number };
 
 /** Why the server said no to something. Only ever one of these fixed words, which the browser turns into text. */
 export type RefusalReason =
+  | 'duel_unavailable'
+  | 'duel_in_progress'
   | 'enemies_near'
   | 'interrupted'
   | 'grace_full'
@@ -299,7 +302,20 @@ export type RefusalReason =
   /** Travelling or resting again too soon after the last time (TRAVEL_COOLDOWN_SECONDS, REST_COOLDOWN_SECONDS). */
   | 'too_soon';
 
+export type DuelAction =
+  | { t: 'challenge'; player: number }
+  | { t: 'duelReply'; id: number; accept: boolean }
+  | { t: 'duelCancel'; id: number };
+
+export type DuelStatus = Extract<ServerMessage, { t: 'duel' }>;
+
 export type ServerMessage =
+  | {
+      t: 'duel';
+      id: number;
+      opponent: string;
+      phase: 'incoming' | 'outgoing' | 'active' | 'declined' | 'cancelled' | 'expired' | 'disconnected' | 'won' | 'lost';
+    }
   | {
       t: 'welcome';
       you: number;
@@ -338,6 +354,7 @@ export type ServerMessage =
   | { t: 'no_character' };
 
 export type ClientMessage =
+  | DuelAction
   | {
       t: 'i';
       /** seq, mx, mz, yaw, flags */

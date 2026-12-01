@@ -5,6 +5,10 @@ import { GameClient, type BossHud, type HudState, type TitleCard } from '../game
 import { BOSS_NAME } from '../../../shared/boss';
 import { findGrace, TRAVEL_BLOCK_TEXT, TRAVEL_COOLDOWN_SECONDS } from '../../../shared/graces';
 import { MAP } from '../../../shared/mapData';
+<<<<<<< HEAD
+=======
+import type { DuelAction, DuelStatus } from '../../../shared/protocol';
+>>>>>>> origin/main
 import type { ConnectionStatus } from '../game/net';
 import { BinaryDust } from '../components/BinaryDust';
 import { controlsFor } from '../components/Hud';
@@ -33,6 +37,21 @@ const STATUS_MESSAGE: Partial<Record<ConnectionStatus, string>> = {
 
 const BANNER_MS = 2600;
 
+<<<<<<< HEAD
+=======
+const DUEL_TEXT: Record<DuelStatus['phase'], (opponent: string) => string> = {
+  incoming: (name) => `${name} challenged you. Pause to respond.`,
+  outgoing: (name) => `Waiting for ${name} to respond.`,
+  active: (name) => `Dueling ${name}`,
+  declined: (name) => `Challenge with ${name} declined.`,
+  cancelled: (name) => `Duel with ${name} cancelled.`,
+  expired: (name) => `Challenge with ${name} expired.`,
+  disconnected: (name) => `${name} disconnected.`,
+  won: (name) => `You won the duel against ${name}.`,
+  lost: (name) => `You lost the duel against ${name}.`,
+};
+
+>>>>>>> origin/main
 /** A title card fades in for 0.5 s, holds, then fades out for 1 s. pages.css has the same timings. */
 const TITLE_HOLD_MS: Record<TitleCard['kind'], number> = { boss: 2600, victory: 3500 };
 const TITLE_FADE_MS = 1500;
@@ -231,6 +250,9 @@ export function GamePage() {
   const [status, setStatus] = useState<ConnectionStatus>('connecting');
   const [locked, setLocked] = useState(false);
   const [hud, setHud] = useState<HudState | null>(null);
+  const [duel, setDuel] = useState<DuelStatus | null>(null);
+  const [opponentId, setOpponentId] = useState(0);
+  const sendDuel = (action: DuelAction) => clientRef.current?.duel(action);
   const [dust, setDust] = useState(0);
   const dustRef = useRef<HTMLElement>(null);
   const [banner, setBanner] = useState<{ key: number; title: string; detail: string } | null>(null);
@@ -340,6 +362,8 @@ export function GamePage() {
         setStatus(next);
         // Whatever these were showing is gone, and a reconnect starts standing in a new world state.
         if (next !== 'open') {
+          setDuel(null);
+          setOpponentId(0);
           showGrace(0);
           showMap(false);
           clientRef.current?.closeOverlay(false);
@@ -348,6 +372,7 @@ export function GamePage() {
         if (next === 'lost' || next === 'expired') void refresh();
       },
       onHud: setHud,
+      onDuel: setDuel,
       onPointerLock: (next) => {
         lockedRef.current = next;
         setLocked(next);
@@ -521,6 +546,7 @@ export function GamePage() {
         </div>
 
         <div className="game__online">
+          {locked && duel && <p role="status">{DUEL_TEXT[duel.phase](duel.opponent)}</p>}
           <p>
             {hud ? `${hud.online} ${hud.online === 1 ? 'player' : 'players'} online` : 'Connecting…'}
             {hud && hud.ping > 0 && <small> · {hud.ping} ms delay</small>}
@@ -630,6 +656,33 @@ export function GamePage() {
                 Settings
               </button>
             </div>
+<<<<<<< HEAD
+=======
+            <section aria-label="Player duels">
+              {duel && <p role="status">{DUEL_TEXT[duel.phase](duel.opponent)}</p>}
+              <div className="game__menu-buttons">
+                {duel?.phase === 'incoming' ? (
+                  <>
+                    <button type="button" className="btn btn--small" onClick={() => sendDuel({ t: 'duelReply', id: duel.id, accept: true })}>Accept</button>
+                    <button type="button" className="btn btn--small" onClick={() => sendDuel({ t: 'duelReply', id: duel.id, accept: false })}>Decline</button>
+                  </>
+                ) : duel?.phase === 'outgoing' || duel?.phase === 'active' ? (
+                  <button type="button" className="btn btn--small" onClick={() => sendDuel({ t: 'duelCancel', id: duel.id })}>
+                    {duel.phase === 'active' ? 'Forfeit Duel' : 'Cancel Challenge'}
+                  </button>
+                ) : !!hud?.opponents.length && (
+                  <>
+                    <select className="btn btn--small" aria-label="Duel opponent" value={opponentId} onChange={(event) => setOpponentId(Number(event.target.value))}>
+                      <option value={0}>Choose a player</option>
+                      {hud.opponents.map(({ id, username }) => <option key={id} value={id}>{username}</option>)}
+                    </select>
+                    <button type="button" className="btn btn--small" disabled={!hud.opponents.some(({ id }) => id === opponentId)}
+                      onClick={() => sendDuel({ t: 'challenge', player: opponentId })}>Challenge</button>
+                  </>
+                )}
+              </div>
+            </section>
+>>>>>>> origin/main
             <dl className="game__keys">
               {controlsFor(device).map(({ action, label }) => (
                 <div key={action}>

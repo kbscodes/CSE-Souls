@@ -5,6 +5,7 @@ import type {
   BossSnapshot,
   ClientMessage,
   CreatureSnapshot,
+  DuelStatus,
   GameEvent,
   PlayerInfo,
   PlayerSnapshot,
@@ -103,6 +104,7 @@ export interface NetEvents {
   onInfo: (player: PlayerInfo) => void;
   onUpgraded: (stat: StatKey) => void;
   onRefused: (reason: RefusalReason) => void;
+  onDuel: (status: DuelStatus) => void;
 }
 
 /**
@@ -243,6 +245,9 @@ export class GameConnection {
         break;
       case 'upgraded':
         this.events.onUpgraded(message.stat);
+        break;
+      case 'duel':
+        this.events.onDuel(message);
         break;
       case 'refused':
         this.events.onRefused(message.reason);
