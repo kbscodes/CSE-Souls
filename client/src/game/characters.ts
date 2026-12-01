@@ -1,8 +1,8 @@
 import * as THREE from 'three';
 import { GLTFLoader, type GLTF } from 'three/addons/loaders/GLTFLoader.js';
 import { clone as cloneSkinned } from 'three/addons/utils/SkeletonUtils.js';
-import type { Appearance, ClassId, Stats } from '../../../shared/classes';
-import { weaponFor } from '../../../shared/combat';
+import { WEAPON_CHOICES, clampVariant, type Appearance, type ClassId, type Stats } from '../../../shared/classes';
+import { WEAPONS, weaponFor, type WeaponStats } from '../../../shared/combat';
 import { DODGE_SECONDS, DRINK_SECONDS, JUMP_SECONDS, STAGGER_SECONDS, deriveStats, type AnimationId } from '../../../shared/sim';
 import { ARMORY } from './armory';
 import { CRITICAL_SECONDS } from './attacks/types';
@@ -111,13 +111,18 @@ export interface AppearanceOption {
 /** The choices shown on the customization screen for this class. */
 export function appearanceOptions(classId: ClassId, appearance: Appearance): AppearanceOption[] {
   const visual = VISUALS[classId];
-  const options: AppearanceOption[] = [
-    { key: 'variant', label: 'Starting weapon', isColor: false, choices: ARMORY[classId].map((weapon) => weapon.label) },
+  const options: AppearanceOption[] = [];
+  // Only a class with a real choice of weapon gets the row: the others always start with their one weapon.
+  const weaponChoices = WEAPON_CHOICES[classId] ?? 1;
+  if (weaponChoices > 1) {
+    options.push({ key: 'variant', label: 'Starting weapon', isColor: false, choices: ARMORY[classId].slice(0, weaponChoices).map((weapon) => weapon.label) });
+  }
+  options.push(
     { key: 'body', label: 'Body', isColor: false, choices: ['Male', 'Female'] },
     { key: 'skin', label: 'Skin tone', isColor: true, choices: SKIN_TINTS },
     { key: 'hair', label: 'Hair', isColor: false, choices: HAIR_STYLES.map((style) => style.label) },
     { key: 'hairColor', label: 'Hair color', isColor: true, choices: HAIR_TINTS },
-  ];
+  );
   if (appearance.body === 0) options.push({ key: 'beard', label: 'Beard', isColor: false, choices: ['None', 'Beard'] });
   options.push(
     { key: 'cloth', label: 'Clothing color', isColor: true, choices: CLOTH_TINTS },
@@ -265,7 +270,31 @@ export interface CharacterModel {
   criticalTimeScale: () => number;
   /** Meters along the facing that the critical ends up moved: the player's position should move this far by its end. */
   criticalTravel: number;
+  /** Seconds of the whole heavy with no charge, after Speed: deriveStats(stats, weapon).heavySeconds. 0 for none. */
+  heavySeconds: number;
+  /**
+   * Call every frame while the animation is 'heavy'. holding is true while the player's state says it is charging at
+   * the hold point (heavy === HEAVY_CHARGING and attackTime <= Derived.heavyHoldAt): the keys stop at the hold key
+   * and the pose trembles and leans in as charge (0 to 1) grows. false lets it carry on. Does nothing otherwise.
+   */
+  setHeavyHold: (holding: boolean, charge: number) => void;
+  /** 0 to 1 through the heavy's keys (time held at the hold key doesn't count), -1 outside a heavy. */
+  heavyPhase: () => number;
+  /** Named moments as shares of the keys, like criticalMarks: at least 'hold' and 'impact'. */
+  heavyMarks: () => Readonly<Record<string, number>>;
   dispose: () => void;
+}
+
+/** For the development pages only. */
+export interface CharacterOptions {
+  /** Holds appearance.variant's weapon even when its class no longer offers it, to inspect the old weapons. */
+  anyWeapon?: boolean;
+}
+
+/** Seconds of a weapon's heavy with no charge and no Speed bonus, or 0 if it has none. */
+function baseHeavySeconds(weapon: WeaponStats): number {
+  const heavy = weapon.heavy;
+  return heavy ? heavy.windupSeconds + heavy.releaseSeconds + heavy.recoverSeconds : 0;
 }
 
 /**
@@ -292,11 +321,20 @@ function seatShoulderPlate(mesh: THREE.SkinnedMesh) {
   seatedPlates.add(geometry);
 }
 
-export async function createCharacter(classId: ClassId, appearance: Appearance, stats?: Stats): Promise<CharacterModel> {
+export async function createCharacter(
+  classId: ClassId,
+  appearance: Appearance,
+  stats?: Stats,
+  options?: CharacterOptions,
+): Promise<CharacterModel> {
   const visual = VISUALS[classId];
-  const setup = ARMORY[classId][appearance.variant] ?? ARMORY[classId][0];
-  const weapon = weaponFor(classId, appearance.variant);
-  const attackSeconds = stats ? deriveStats(stats, weapon).attackSeconds : weapon.attackSeconds;
+  // An old save's weapon that its class no longer offers shows as the one it does, as the server's rules use.
+  const variant = options?.anyWeapon ? appearance.variant : clampVariant(classId, appearance.variant);
+  const setup = ARMORY[classId][variant] ?? ARMORY[classId][0];
+  const weapon = (options?.anyWeapon ? WEAPONS[classId][variant] : undefined) ?? weaponFor(classId, variant);
+  const derived = stats ? deriveStats(stats, weapon) : null;
+  const attackSeconds = derived ? derived.attackSeconds : weapon.attackSeconds;
+  const heavySeconds = derived ? derived.heavySeconds : baseHeavySeconds(weapon);
   const gender = appearance.body === 1 ? 'Female' : 'Male';
   const [kit, clips, weapons] = await Promise.all([
     loadFile(gender === 'Male' ? 'kit-male.glb' : 'kit-female.glb'),
@@ -399,6 +437,7 @@ export async function createCharacter(classId: ClassId, appearance: Appearance, 
     (material) => materials.push(material),
     attackSeconds,
     DRINK_SECONDS,
+    heavySeconds,
   );
 
   const mixer = new THREE.AnimationMixer(model);
@@ -416,9 +455,12 @@ export async function createCharacter(classId: ClassId, appearance: Appearance, 
     rest: NEUTRAL_CLIP,
     // playCritical() drives the real critical; this only covers a 'critical' id reaching play() first.
     critical: NEUTRAL_BODY,
+    // The rig's heavy keys move the whole body, over a neutral one unless the heavy names a clip.
+    heavy: rig.heavyClip ?? NEUTRAL_BODY,
   };
   const oneShotSeconds: Partial<Record<AnimationId, number>> = {
     attack: attackSeconds,
+    heavy: heavySeconds > 0 ? heavySeconds : undefined,
     dodge: DODGE_SECONDS,
     hit: STAGGER_SECONDS,
     jump: JUMP_START_SECONDS,
@@ -492,6 +534,10 @@ export async function createCharacter(classId: ClassId, appearance: Appearance, 
       name = setup.attacks[attackIndex % setup.attacks.length].clip ?? NEUTRAL_BODY;
       rig.startAttack(attackIndex);
       attackIndex += 1;
+    } else if (id === 'heavy') {
+      // Every new heavy starts its keys from the top, however the last one ended.
+      rig.startHeavy();
+      name = clipNames.heavy;
     } else {
       name = clipNames[id];
     }
@@ -563,7 +609,7 @@ export async function createCharacter(classId: ClassId, appearance: Appearance, 
       if (inCritical && rig.criticalPhase() < 0) endCritical();
       if (seconds <= 0) return;
       sinceFootfall += seconds;
-      const grounded = currentId === 'walk' || currentId === 'run' || currentId === 'attack' || currentId === 'drink';
+      const grounded = currentId === 'walk' || currentId === 'run' || currentId === 'attack' || currentId === 'heavy' || currentId === 'drink';
       for (const foot of planted) {
         const y = model.worldToLocal(foot.bone.getWorldPosition(footAt)).y;
         const lifted = y - foot.restY;
@@ -600,6 +646,12 @@ export async function createCharacter(classId: ClassId, appearance: Appearance, 
       sinceAttack = 0;
     },
     attackSeconds,
+    heavySeconds,
+    setHeavyHold: (holding, charge) => {
+      if (currentId === 'heavy') rig.setHeavyHold(holding, charge);
+    },
+    heavyPhase: () => (currentId === 'heavy' ? rig.heavyPhase() : -1),
+    heavyMarks: rig.heavyMarks,
     dispose: () => {
       rig.dispose();
       mixer.stopAllAction();

@@ -296,6 +296,9 @@ const GATHER_FROM = 0.05;
 const GATHER_LIFT = 0.45;
 const GLOW_GONE_FROM = 0.7;
 const GLOW_PAGES = 1.1;
+/** How far the page flutters, and how much more the book glows, at a fully charged heavy. */
+const CHARGE_FLUTTER = 0.22;
+const CHARGE_GLOW = 0.55;
 
 // One additive plane per book, sharing all of this, since the look only changes by how big it is.
 let glowGeometry: THREE.PlaneGeometry | null = null;
@@ -351,8 +354,11 @@ function bookGlow(book: THREE.Object3D): BookGlow {
   return glow;
 }
 
-/** The loose page stirs a little all the time, and lifts and falls back during a cast. */
-export function animateOpenBook(book: THREE.Object3D, clock: number, attackPhase: number): void {
+/**
+ * The loose page stirs a little all the time, and lifts and falls back during a cast. charge (0 to 1) is a heavy
+ * being held: the page flutters and the glow swells with it.
+ */
+export function animateOpenBook(book: THREE.Object3D, clock: number, attackPhase: number, charge = 0): void {
   const joints = book.userData.loosePage as THREE.Object3D[] | undefined;
   if (!joints) return;
   const stir = 0.035 + Math.sin(clock * 1.3) * 0.02 + Math.sin(clock * 3.1) * 0.01;
@@ -363,12 +369,14 @@ export function animateOpenBook(book: THREE.Object3D, clock: number, attackPhase
   }
   const casting = attackPhase >= 0;
   const gather = casting ? THREE.MathUtils.smoothstep(attackPhase, GATHER_FROM, CAST_START) : 0;
-  const lift = Math.max(cast, casting ? gather * GATHER_LIFT * (1 - THREE.MathUtils.smoothstep(attackPhase, CAST_PEAK, 1)) : 0);
+  const held = Math.max(0, Math.min(1, charge));
+  const flutter = held * CHARGE_FLUTTER * (0.5 + 0.5 * Math.sin(clock * 17));
+  const lift = Math.max(cast, casting ? gather * GATHER_LIFT * (1 - THREE.MathUtils.smoothstep(attackPhase, CAST_PEAK, 1)) : 0) + flutter;
   joints[0].rotation.y = -(LEAF_REST[0] + stir + lift * CAST_LIFT);
   for (let i = 1; i < joints.length; i += 1) joints[i].rotation.y = -(LEAF_REST[i] - lift * CAST_TRAIL);
 
   // Costs nothing until the first cast, and stays out of the way between them.
-  const glowing = casting ? gather * (1 - THREE.MathUtils.smoothstep(attackPhase, GLOW_GONE_FROM, 1)) : 0;
+  const glowing = (casting ? gather * (1 - THREE.MathUtils.smoothstep(attackPhase, GLOW_GONE_FROM, 1)) : 0) + held * CHARGE_GLOW;
   const existing = book.userData.glow as BookGlow | undefined;
   if (!existing && glowing <= 0) return;
   const glow = existing ?? bookGlow(book);

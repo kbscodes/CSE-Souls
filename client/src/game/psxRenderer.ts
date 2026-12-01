@@ -418,6 +418,12 @@ export class PsxRenderer {
   private lastNow = 0;
   private tapeTime = Math.random() * 50;
   private echoFresh = false;
+  /** The page size of the canvas, as last given to setSize. */
+  private viewWidth = 1;
+  private viewHeight = 1;
+  /** The Graphics settings (client/src/settings.ts): the low-res picture's size, and the canvas's own resolution. */
+  private renderScale = 1;
+  private outputScale = 1;
 
   constructor(canvas: HTMLCanvasElement) {
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance' });
@@ -494,8 +500,39 @@ export class PsxRenderer {
   }
 
   setSize(width: number, height: number): void {
-    this.renderer.setSize(width, height, false);
-    const internalHeight = Math.min(MAX_INTERNAL_HEIGHT, Math.max(MIN_INTERNAL_HEIGHT, Math.round(height / 3)));
+    this.viewWidth = Math.max(1, width);
+    this.viewHeight = Math.max(1, height);
+    this.applySize();
+  }
+
+  /**
+   * The Graphics setting "Render scale": multiplies the height of the low-res picture the scene is drawn at
+   * (normally 240 to 300 lines). Below 1 is cheaper and blockier, above 1 sharper. Clamped to 0.5 to 1.5.
+   */
+  setRenderScale(scale: number): void {
+    const next = Number.isFinite(scale) ? Math.min(1.5, Math.max(0.5, scale)) : 1;
+    if (next === this.renderScale) return;
+    this.renderScale = next;
+    this.applySize();
+  }
+
+  /**
+   * The quality preset's output resolution: the canvas is drawn at this share of its page size and stretched to
+   * fill it (the picture is low-res anyway). 0.5 quarters the cost of the full-screen passes. Clamped to 0.25 to 1.
+   */
+  setOutputScale(scale: number): void {
+    const next = Number.isFinite(scale) ? Math.min(1, Math.max(0.25, scale)) : 1;
+    if (next === this.outputScale) return;
+    this.outputScale = next;
+    this.applySize();
+  }
+
+  private applySize(): void {
+    const width = this.viewWidth;
+    const height = this.viewHeight;
+    this.renderer.setSize(Math.max(1, Math.round(width * this.outputScale)), Math.max(1, Math.round(height * this.outputScale)), false);
+    const usual = Math.min(MAX_INTERNAL_HEIGHT, Math.max(MIN_INTERNAL_HEIGHT, Math.round(height / 3)));
+    const internalHeight = Math.max(90, Math.round(usual * this.renderScale));
     const internalWidth = Math.max(1, Math.round((internalHeight * width) / Math.max(1, height)));
     this.target.setSize(internalWidth, internalHeight);
     this.picture.setSize(internalWidth, internalHeight);

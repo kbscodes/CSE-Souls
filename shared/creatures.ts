@@ -1,4 +1,5 @@
 /** Numbers for animals and other creatures. The server runs them; the browser only draws them. */
+import { BOSS_NAME } from './boss.js';
 
 /** 'boss' hunts like a hunter but picks from the moves in shared/boss.ts instead of biting. */
 export type CreatureBehavior = 'hunter' | 'prey' | 'boss';
@@ -40,8 +41,11 @@ export const CREATURES: readonly CreatureKind[] = [
   { id: 'stag', name: 'Stag', behavior: 'prey', health: 90, damage: 0, windup: 0, recovery: 0, walkSpeed: 1.3, runSpeed: 7, aggro: 10, leash: 60, biteRange: 0, radius: 0.8, poise: 20, dustChance: 1, dustMin: 6, dustMax: 9, respawnSeconds: 60 },
   { id: 'fox', name: 'Fox', behavior: 'prey', health: 20, damage: 0, windup: 0, recovery: 0, walkSpeed: 1.1, runSpeed: 7, aggro: 7, leash: 50, biteRange: 0, radius: 0.4, poise: 1, dustChance: 0.7, dustMin: 1, dustMax: 2, respawnSeconds: 30 },
   { id: 'bull', name: 'Black Aurochs', behavior: 'hunter', health: 320, damage: 30, windup: 0.8, recovery: 1.2, walkSpeed: 1.5, runSpeed: 6, aggro: 9, leash: 30, biteRange: 2.4, radius: 1.2, poise: 90, dustChance: 1, dustMin: 20, dustMax: 30, respawnSeconds: 90 },
-  // A first, easy boss. damage, windup, recovery and biteRange are fallbacks: its real moves are in shared/boss.ts.
-  { id: 'bull_boss', name: 'Cinderhorn, the Great Bull', behavior: 'boss', health: 900, damage: 22, windup: 0.9, recovery: 1.4, walkSpeed: 1.6, runSpeed: 5, aggro: 26, leash: 30, biteRange: 6, radius: 3.2, poise: 150, dustChance: 1, dustMin: 120, dustMax: 160, respawnSeconds: 240, scale: 4, model: 'bull' },
+  // Hartlof The Bull, the professor bull. damage, windup, recovery and biteRange are fallbacks: its real moves are in
+  // shared/boss.ts. health is its max with one fighter (BOSS_SCALING.baseHealth): the server scales it with the
+  // fight. leash matches ARENA.leash in shared/layout.ts, and respawnSeconds BOSS_FIGHT.respawnSeconds. Its id and
+  // model ('hartloff') are internal and stay as they are.
+  { id: 'bull_boss', name: BOSS_NAME, behavior: 'boss', health: 1400, damage: 24, windup: 0.9, recovery: 1.1, walkSpeed: 1.8, runSpeed: 5.5, aggro: 30, leash: 26, biteRange: 7, radius: 3.2, poise: 180, dustChance: 1, dustMin: 150, dustMax: 200, respawnSeconds: 60, scale: 4, model: 'hartloff' },
 ];
 
 /** True for creatures that fight players: hunters and bosses. Use this rather than comparing with 'hunter'. */

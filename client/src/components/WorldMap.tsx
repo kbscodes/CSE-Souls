@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { ARENA, CLEARINGS, FOG_GATE, WOODS_EDGE } from '../../../shared/layout';
 import { MAP } from '../../../shared/mapData';
 import type { MapView } from '../game/GameClient';
 import { getInputDevice } from '../game/inputDevice';
@@ -6,11 +7,15 @@ import { padFocus, showPadNote, type PadNavDetail, type PadStickDetail } from '.
 import { PadHints, type PadHint } from '../ui/PadHints';
 import { PadGlyph, useInputDevice } from './InputGlyph';
 import '../styles/map-pad.css';
+import '../styles/map-demo.css';
 
-const PAINTING_URL = '/map/world.webp';
-const SURROUND_URL = '/map/surround.webp';
+/** The map's version is in the address, so a browser that cached an older world's painting fetches the new one. */
+const PAINTING_URL = `/map/world.webp?v=${MAP.version}`;
+const SURROUND_URL = `/map/surround.webp?v=${MAP.version}`;
+/** The arena's marker, a horned skull, drawn in gold over the painting. */
+const SKULL_URL = '/icons/horned-skull.svg';
 /** The ground the surround picture covers. Must match SURROUND in tools/build-world-map.mjs. */
-const SURROUND_AREA = { minX: -480, maxX: 480, minZ: -420, maxZ: 340 };
+const SURROUND_AREA = { minX: -200, maxX: 200, minZ: -280, maxZ: 230 };
 /** How far in from each side the painting dissolves into the surround, in meters. */
 const SHEET_FEATHER = 30;
 const { minX, maxX, minZ, maxZ } = MAP.bounds;
@@ -20,11 +25,17 @@ const MAP_HEIGHT = maxZ - minZ;
 const PICK_PIXELS = 18;
 const OTHER_PLAYERS_NAMED = 12;
 const DRAG_PIXELS = 4;
-/** How close the picture can get, in CSS pixels per meter. The painting holds 4.8 pixels a meter, and much past that it turns to mush. */
-const MOST_ZOOM = 6;
+/** How close the picture can get, in CSS pixels per meter. The painting holds 8 pixels a meter, and much past that it turns to mush. */
+const MOST_ZOOM = 10;
 const WHEEL_SPEED = 0.0016;
-/** Grace names come in from this close, in CSS pixels per meter. */
-const NAMES_FROM = 3.9;
+/** Grace names come in from this close, in CSS pixels per meter. A full-screen map is about 3, so they show at once there. */
+const NAMES_FROM = 2.6;
+/** Region names fade out between these zooms, in CSS pixels per meter: by then the land itself says where you are. */
+const REGIONS_FADE_FROM = 4.6;
+const REGIONS_FADE_TO = 8;
+/** The veil and the sheet's soft edge are small masks, this many cells across, with rows to match the map's shape. */
+const MASK_COLUMNS = 160;
+const MASK_ROWS = Math.round((MASK_COLUMNS * MAP_HEIGHT) / MAP_WIDTH);
 
 /* The controller cursor. Distances are in CSS pixels on screen. */
 /** How fast the cursor crosses the screen at full stick. */
@@ -56,30 +67,30 @@ const UNFOUND_ALPHA = 0.74;
 const DISPLAY_FONT = 'Cinzel, Georgia, serif';
 
 /**
- * Where each region's name goes, placed by eye so it sits on open ground and misses the road and buildings.
- * Size is how much the place matters on the way through the game. Names fade out as you zoom in, the big ones last.
+ * Where each region's name goes, placed by eye so it sits on open ground and misses the road and the graces.
+ * Size is how much the place matters on the way through the game. Names fade out as you zoom in.
  */
 const REGIONS: ReadonlyArray<{ zone: string; lines: string[]; x: number; z: number; size: number }> = [
-  { zone: 'Fallen Citadel', lines: ['Fallen Citadel'], x: 0, z: -211, size: 25 },
-  { zone: 'Throne of Ash', lines: ['Throne of Ash'], x: 0, z: -264, size: 18 },
-  { zone: 'Cursed Forest', lines: ['Cursed Forest'], x: 115, z: -50, size: 18 },
-  { zone: 'Sunken Graveyard', lines: ['Sunken', 'Graveyard'], x: -150, z: 8, size: 21 },
-  { zone: 'Ash Flats', lines: ['Ash Flats'], x: 30, z: -66, size: 12 },
-  { zone: 'Forsaken Village', lines: ['Forsaken', 'Village'], x: -38, z: 16, size: 13 },
-  { zone: 'Pale Meadow', lines: ['Pale Meadow'], x: -112, z: 133, size: 17 },
-  { zone: "Pilgrim's Rest", lines: ["Pilgrim's Rest"], x: 76, z: 183, size: 15 },
+  { zone: "Wanderer's Hearth", lines: ["Wanderer's Hearth"], x: 0, z: 115, size: 13 },
+  { zone: 'Whispering Woods', lines: ['Whispering', 'Woods'], x: 34, z: 70, size: 16 },
+  { zone: 'Mistgate', lines: ['Mistgate'], x: -42, z: -79, size: 12 },
+  { zone: "Hartlof's Arena", lines: ["Hartlof's", 'Arena'], x: 0, z: -111, size: 15 },
 ];
 
+/** Where the arena's skull marker sits: in the middle of the floor, under the region name. */
+const SKULL_AT = { x: ARENA.x, z: ARENA.z - 6 };
+
 /**
- * The graces whose light reveals each zone. A zone with no grace of its own is revealed by the grace
- * nearest to it, or the graveyard and the throne room could never be uncovered.
+ * The graces whose light reveals each zone. A zone with no grace of its own is revealed by the grace nearest
+ * to it. The arena's only grace lights after a victory, so reaching the grace at its gate reveals it too.
  */
 const ZONE_GRACES: ReadonlyArray<readonly number[]> = MAP.zones.map((zone) => {
   const distance = (x: number, z: number) => Math.hypot(Math.max(zone.minX - x, 0, x - zone.maxX), Math.max(zone.minZ - z, 0, z - zone.maxZ));
-  const inside = MAP.graces.filter((grace) => distance(grace.x, grace.z) === 0).map((grace) => grace.id);
-  if (inside.length > 0) return inside;
-  const nearest = [...MAP.graces].sort((a, b) => distance(a.x, a.z) - distance(b.x, b.z))[0];
-  return nearest ? [nearest.id] : [];
+  const inside = MAP.graces.filter((grace) => distance(grace.x, grace.z) === 0);
+  const nearestOther = MAP.graces.filter((grace) => !grace.boss && distance(grace.x, grace.z) > 0).sort((a, b) => distance(a.x, a.z) - distance(b.x, b.z))[0];
+  const ids = inside.map((grace) => grace.id);
+  if ((inside.length === 0 || inside.every((grace) => grace.boss)) && nearestOther) ids.push(nearestOther.id);
+  return ids;
 });
 
 /* ---------- Loading ---------- */
@@ -118,6 +129,24 @@ function loadSurround(): Promise<ImageBitmap> {
   return surroundBytes.then((bytes) => createImageBitmap(bytes));
 }
 
+let skullImage: Promise<HTMLImageElement> | null = null;
+
+/** The arena's skull, loaded once. A failure is forgotten, so the next map tries again. */
+function loadSkull(): Promise<HTMLImageElement> {
+  if (!skullImage) {
+    skullImage = new Promise((resolve, reject) => {
+      const image = new Image();
+      image.onload = () => resolve(image);
+      image.onerror = () => reject(new Error('The arena marker could not be loaded'));
+      image.src = SKULL_URL;
+    });
+    skullImage.catch(() => {
+      skullImage = null;
+    });
+  }
+  return skullImage;
+}
+
 function makeCanvas(width: number, height: number): HTMLCanvasElement {
   const canvas = document.createElement('canvas');
   canvas.width = Math.max(1, Math.round(width));
@@ -149,7 +178,7 @@ function freePlate(plate: Plate | null): void {
   plate.half.width = 0;
 }
 
-/** A plain drawing of the land from the map data, for while the painting loads or if it can't. */
+/** A plain drawing of the land from the map data, for while the painting loads or if it can't: the woods, the road and the arena. */
 function sketchPlate(): Plate {
   const scale = 2;
   const sketch = makeCanvas(MAP_WIDTH * scale, MAP_HEIGHT * scale);
@@ -157,14 +186,38 @@ function sketchPlate(): Plate {
   if (!context) return withHalf(sketch);
   const x = (value: number) => (value - minX) * scale;
   const y = (value: number) => (value - minZ) * scale;
-  context.fillStyle = '#2b2116';
+  // Deep woods everywhere, then the valley floor inside the woods edge and the arena's paved ring.
+  context.fillStyle = '#1d1810';
   context.fillRect(0, 0, sketch.width, sketch.height);
-  MAP.zones.forEach((zone, index) => {
-    context.fillStyle = index % 2 === 0 ? 'rgba(201, 164, 92, 0.1)' : 'rgba(125, 95, 43, 0.16)';
-    context.fillRect(x(zone.minX), y(zone.minZ), (zone.maxX - zone.minX) * scale, (zone.maxZ - zone.minZ) * scale);
-    context.strokeStyle = 'rgba(201, 164, 92, 0.22)';
-    context.strokeRect(x(zone.minX), y(zone.minZ), (zone.maxX - zone.minX) * scale, (zone.maxZ - zone.minZ) * scale);
-  });
+  context.beginPath();
+  for (let i = 0; i + 1 < WOODS_EDGE.length; i += 2) {
+    if (i === 0) context.moveTo(x(WOODS_EDGE[i]), y(WOODS_EDGE[i + 1]));
+    else context.lineTo(x(WOODS_EDGE[i]), y(WOODS_EDGE[i + 1]));
+  }
+  const last = WOODS_EDGE.length - 2;
+  const from = Math.atan2(WOODS_EDGE[last + 1] - ARENA.z, WOODS_EDGE[last] - ARENA.x);
+  const to = Math.atan2(WOODS_EDGE[1] - ARENA.z, WOODS_EDGE[0] - ARENA.x);
+  // Round the arena's far side, away from the gate, back to where the woods edge began.
+  context.arc(x(ARENA.x), y(ARENA.z), ARENA.wallRadius * scale, from, to, false);
+  context.closePath();
+  context.fillStyle = '#3a2e1d';
+  context.fill();
+  context.strokeStyle = 'rgba(12, 9, 5, 0.8)';
+  context.lineWidth = 3;
+  context.stroke();
+  for (const clearing of CLEARINGS) {
+    context.beginPath();
+    context.arc(x(clearing.x), y(clearing.z), clearing.radius * scale, 0, Math.PI * 2);
+    context.fillStyle = 'rgba(201, 164, 92, 0.12)';
+    context.fill();
+  }
+  context.beginPath();
+  context.arc(x(ARENA.x), y(ARENA.z), ARENA.wallRadius * scale, 0, Math.PI * 2);
+  context.fillStyle = 'rgba(201, 180, 130, 0.22)';
+  context.fill();
+  context.strokeStyle = 'rgba(236, 213, 155, 0.5)';
+  context.lineWidth = 2.5;
+  context.stroke();
   const line = (points: readonly number[], color: string, width: number) => {
     context.beginPath();
     for (let i = 0; i + 1 < points.length; i += 2) {
@@ -214,8 +267,8 @@ const zoneDistance = (zone: (typeof MAP.zones)[number], x: number, z: number) =>
  */
 function unexploredMask(known: readonly boolean[]): HTMLCanvasElement | null {
   if (known.every(Boolean)) return null;
-  const columns = 240;
-  const rows = 250;
+  const columns = MASK_COLUMNS;
+  const rows = MASK_ROWS;
   const mask = makeCanvas(columns, rows);
   const context = mask.getContext('2d');
   if (!context) return null;
@@ -231,8 +284,9 @@ function unexploredMask(known: readonly boolean[]): HTMLCanvasElement | null {
         if (known[index]) toKnown = Math.min(toKnown, distance);
         else toUnknown = Math.min(toUnknown, distance);
       });
-      const drift = (veilNoise(x * 0.018, z * 0.018) - 0.5) * 44 + (veilNoise(x * 0.06 + 40, z * 0.06) - 0.5) * 20 + (veilNoise(x * 0.17, z * 0.17 + 70) - 0.5) * 8;
-      image.data[(row * columns + column) * 4 + 3] = smooth(-20, 20, Math.min(toKnown, 400) - Math.min(toUnknown, 400) + drift) * 255;
+      // A small map gets a tighter, finer edge: about 12 m of fade, pushed around by a few meters of noise.
+      const drift = (veilNoise(x * 0.04, z * 0.04) - 0.5) * 16 + (veilNoise(x * 0.12 + 40, z * 0.12) - 0.5) * 7 + (veilNoise(x * 0.3, z * 0.3 + 70) - 0.5) * 3;
+      image.data[(row * columns + column) * 4 + 3] = smooth(-6, 6, Math.min(toKnown, 400) - Math.min(toUnknown, 400) + drift) * 255;
     }
   }
   context.putImageData(image, 0, 0);
@@ -241,8 +295,8 @@ function unexploredMask(known: readonly boolean[]): HTMLCanvasElement | null {
 
 /** A small mask, opaque except for a wandering fade around the sheet's four sides. */
 function sheetEdge(): HTMLCanvasElement | null {
-  const columns = 240;
-  const rows = 250;
+  const columns = MASK_COLUMNS;
+  const rows = MASK_ROWS;
   const mask = makeCanvas(columns, rows);
   const context = mask.getContext('2d');
   if (!context) return null;
@@ -418,7 +472,7 @@ function graceSprite(ratio: number): HTMLCanvasElement {
   return sprite;
 }
 
-/** A compass rose in the same ink as the region names. North is at the top: the citadel's side of the world. */
+/** A compass rose in the same ink as the region names. North is at the top: the arena's side of the world. */
 function compassSprite(ratio: number): HTMLCanvasElement {
   const size = Math.round(96 * ratio);
   const sprite = makeCanvas(size, size + Math.round(16 * ratio));
@@ -477,6 +531,48 @@ function compassSprite(ratio: number): HTMLCanvasElement {
   return sprite;
 }
 
+/** The arena's marker: a horned skull in old gold, on a dark halo, ringed like a seal. */
+function skullSprite(ratio: number, image: HTMLImageElement): HTMLCanvasElement {
+  const size = Math.round(40 * ratio);
+  const sprite = makeCanvas(size, size);
+  const context = sprite.getContext('2d');
+  if (!context) return sprite;
+  const middle = size / 2;
+  const inner = size * 0.62;
+  // The skull alone in gold, made on its own canvas so its shape can be filled.
+  const gold = makeCanvas(inner, inner);
+  const golden = gold.getContext('2d');
+  if (golden) {
+    golden.drawImage(image, 0, 0, inner, inner);
+    golden.globalCompositeOperation = 'source-in';
+    const fill = golden.createLinearGradient(0, 0, 0, inner);
+    fill.addColorStop(0, GOLD_PALE);
+    fill.addColorStop(0.55, GOLD_BRIGHT);
+    fill.addColorStop(1, '#b8873e');
+    golden.fillStyle = fill;
+    golden.fillRect(0, 0, inner, inner);
+  }
+  const disc = context.createRadialGradient(middle, middle, 0, middle, middle, middle);
+  disc.addColorStop(0, 'rgba(40, 10, 6, 0.92)');
+  disc.addColorStop(0.62, 'rgba(20, 8, 4, 0.88)');
+  disc.addColorStop(1, 'rgba(11, 7, 3, 0)');
+  context.fillStyle = disc;
+  context.fillRect(0, 0, size, size);
+  context.beginPath();
+  context.arc(middle, middle, size * 0.4, 0, Math.PI * 2);
+  context.strokeStyle = HALO;
+  context.lineWidth = 3 * ratio;
+  context.stroke();
+  context.strokeStyle = 'rgba(201, 164, 92, 0.9)';
+  context.lineWidth = Math.max(1, 1.1 * ratio);
+  context.stroke();
+  context.shadowColor = 'rgba(255, 160, 80, 0.55)';
+  context.shadowBlur = 6 * ratio;
+  context.drawImage(gold, middle - inner / 2, middle - inner / 2 + ratio * 0.5);
+  gold.width = 0;
+  return sprite;
+}
+
 function backdropSprite(width: number, height: number): HTMLCanvasElement {
   const sprite = makeCanvas(width, height);
   const context = sprite.getContext('2d');
@@ -510,9 +606,11 @@ interface Sprites {
   glow: HTMLCanvasElement;
   grace: HTMLCanvasElement;
   compass: HTMLCanvasElement;
+  /** Made once the skull picture has loaded. */
+  skull: HTMLCanvasElement | null;
 }
 
-function makeSprites(ratio: number): Sprites {
+function makeSprites(ratio: number, skull: HTMLImageElement | null): Sprites {
   return {
     ratio,
     regions: REGIONS.map((region) => textSprite(region.lines.map((line) => line.toUpperCase()), region.size, ratio, REGION_INK, 0.2)),
@@ -520,12 +618,14 @@ function makeSprites(ratio: number): Sprites {
     glow: glowSprite(ratio),
     grace: graceSprite(ratio),
     compass: compassSprite(ratio),
+    skull: skull ? skullSprite(ratio, skull) : null,
   };
 }
 
 function freeSprites(sprites: Sprites | null): void {
   if (!sprites) return;
   for (const sprite of [...sprites.regions, ...sprites.graces.values(), sprites.glow, sprites.grace, sprites.compass]) sprite.width = 0;
+  if (sprites.skull) sprites.skull.width = 0;
 }
 
 const clamp = (low: number, high: number, value: number) => Math.min(high, Math.max(low, value));
@@ -533,6 +633,8 @@ const smooth = (from: number, to: number, value: number) => {
   const t = clamp(0, 1, (value - from) / (to - from));
   return t * t * (3 - 2 * t);
 };
+/** How much the region names still show at this zoom, in CSS pixels per meter. */
+const regionFade = (metersScale: number) => 1 - smooth(REGIONS_FADE_FROM, REGIONS_FADE_TO, metersScale);
 
 /** A round scale length near the given number of meters. */
 function scaleLength(meters: number): number {
@@ -559,21 +661,30 @@ export function WorldMap({
   lit,
   here,
   onPick,
+  selected,
+  onSelect,
 }: {
   view: () => MapView;
   /** Binary Graces this save has lit. */
   lit: readonly number[];
   /** The grace you're resting at, if any. */
   here?: number;
-  /** Makes the graces clickable. The list beside the map does the same for a controller. */
+  /**
+   * Travel. With onSelect, a click or the controller's confirm on the grace already selected travels there;
+   * without it, a click on any grace does.
+   */
   onPick?: (grace: number) => void;
+  /** The grace chosen on the map, ringed in gold. */
+  selected?: number | null;
+  /** Makes every found grace clickable: a click or the controller's confirm chooses it. */
+  onSelect?: (grace: number) => void;
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const plaqueRef = useRef<HTMLDivElement>(null);
   // Read inside the drawing loop, so that the loop doesn't restart whenever one of these changes.
-  const latest = useRef({ view, lit, here, onPick });
-  latest.current = { view, lit, here, onPick };
+  const latest = useRef({ view, lit, here, onPick, selected, onSelect });
+  latest.current = { view, lit, here, onPick, selected, onSelect };
   const device = useInputDevice();
   /** The grace under the controller cursor, for its name plate. */
   const [padTarget, setPadTarget] = useState<number | null>(null);
@@ -602,6 +713,7 @@ export function WorldMap({
     let lastHere: number | undefined;
     let known: boolean[] = knownZones(latest.current.lit, latest.current.here);
     let sprites: Sprites | null = null;
+    let skull: HTMLImageElement | null = null;
     let fontsReady = false;
     let backdrop = makeCanvas(1, 1);
     let burn = makeCanvas(1, 1);
@@ -690,7 +802,7 @@ export function WorldMap({
       burn = burnSprite(width, height);
       if (fontsReady && sprites?.ratio !== ratio) {
         freeSprites(sprites);
-        sprites = makeSprites(ratio);
+        sprites = makeSprites(ratio, skull);
       }
     };
 
@@ -915,12 +1027,13 @@ export function WorldMap({
     };
 
     const graceAt = (x: number, y: number, pickableOnly: boolean): number | null => {
-      const { lit: litNow, here: hereNow, onPick: pick } = latest.current;
-      if (pickableOnly && !pick) return null;
+      const { lit: litNow, here: hereNow, onPick: pick, onSelect: select } = latest.current;
+      if (pickableOnly && !pick && !select) return null;
       let best = PICK_PIXELS * ratio;
       let found: number | null = null;
       for (const grace of MAP.graces) {
-        if (!litNow.includes(grace.id) || (pickableOnly && grace.id === hereNow)) continue;
+        // Choosing can land on the grace you rest at (the bar then says so); travelling straight there can't.
+        if (!litNow.includes(grace.id) || (pickableOnly && !select && grace.id === hereNow)) continue;
         const distance = Math.hypot(screenX(grace.x) - x, screenY(grace.z) - y);
         if (distance <= best) {
           best = distance;
@@ -1109,7 +1222,13 @@ export function WorldMap({
       if (action === 'confirm') {
         event.preventDefault();
         const target = pad.target;
-        const pick = latest.current.onPick;
+        const { onPick: pick, onSelect: select, selected: chosen, here: hereNow } = latest.current;
+        if (select) {
+          if (target === null) showPadNote('Move the cursor onto a Binary Grace.');
+          else if (target === chosen && target !== hereNow && pick) pick(target);
+          else select(target);
+          return;
+        }
         if (target === null) {
           if (pick) showPadNote('Move the cursor onto a Binary Grace to travel there.');
         } else if (target === latest.current.here) {
@@ -1154,6 +1273,40 @@ export function WorldMap({
       const y = on ? screenY(on.z) : screenY(pad.z);
       drawReticle(screenX(pad.x), screenY(pad.z), pad.lock, time, !focused && !!scope);
       placePlaque(x, y);
+    };
+
+    /** The golden mist across the arena's gateway, breathing slowly, the one way into the fight. */
+    const drawGate = (time: number) => {
+      const scale = fit * camera.zoom;
+      // Along the wall: the mist runs across the gate's outward direction.
+      const acrossX = FOG_GATE.nz;
+      const acrossZ = -FOG_GATE.nx;
+      const reach = Math.max(FOG_GATE.halfWidth * scale, 6 * ratio);
+      const x = screenX(FOG_GATE.x);
+      const y = screenY(FOG_GATE.z);
+      if (x < -60 || y < -60 || x > width + 60 || y > height + 60) return;
+      const pulse = reduceMotion.matches ? 0.85 : 0.72 + 0.28 * Math.sin(time / 700);
+      const ax = x - acrossX * reach;
+      const ay = y - acrossZ * reach;
+      const bx = x + acrossX * reach;
+      const by = y + acrossZ * reach;
+      context.save();
+      context.lineCap = 'round';
+      context.beginPath();
+      context.moveTo(ax, ay);
+      context.lineTo(bx, by);
+      context.strokeStyle = HALO;
+      context.lineWidth = Math.max(5 * ratio, 1.8 * scale);
+      context.stroke();
+      context.globalCompositeOperation = 'screen';
+      context.strokeStyle = `rgba(255, 196, 96, ${0.5 * pulse})`;
+      context.lineWidth = Math.max(9 * ratio, 3.4 * scale);
+      context.stroke();
+      context.globalCompositeOperation = 'source-over';
+      context.strokeStyle = `rgba(255, 233, 176, ${0.75 + 0.25 * pulse})`;
+      context.lineWidth = Math.max(2.2 * ratio, 0.9 * scale);
+      context.stroke();
+      context.restore();
     };
 
     const drawName = (target: CanvasRenderingContext2D, name: string, x: number, y: number) => {
@@ -1231,7 +1384,7 @@ export function WorldMap({
 
       if (sprites) {
         // Names give way as you zoom in: by the time the land fills the view, you can see what it is.
-        const labelFade = 1 - smooth(3.9, MOST_ZOOM, scale / ratio);
+        const labelFade = regionFade(scale / ratio);
         if (labelFade > 0) {
           REGIONS.forEach((region, index) => {
             const zoneIndex = MAP.zones.findIndex((zone) => zone.name === region.zone);
@@ -1239,6 +1392,14 @@ export function WorldMap({
             target.globalAlpha = labelFade * (known[zoneIndex] ? FOUND_ALPHA : UNFOUND_ALPHA);
             target.drawImage(sprite, Math.round(screenX(region.x) - sprite.width / 2), Math.round(screenY(region.z) - sprite.height / 2));
           });
+        }
+        // The arena is always marked: it is where the road leads, whether or not you have been.
+        if (sprites.skull) {
+          const mark = sprites.skull;
+          // Smaller on a small map, a little bigger close up.
+          const grow = clamp(0.7, 1.5, scale / ratio / 3.5);
+          target.globalAlpha = 1;
+          target.drawImage(mark, Math.round(screenX(SKULL_AT.x) - (mark.width * grow) / 2), Math.round(screenY(SKULL_AT.z) - (mark.height * grow) / 2), mark.width * grow, mark.height * grow);
         }
         target.globalAlpha = 0.95;
         target.drawImage(sprites.compass, width - sprites.compass.width - 18 * ratio, 18 * ratio);
@@ -1253,10 +1414,10 @@ export function WorldMap({
       lastTime = time;
       // Read once a frame: this walks every player in the world.
       const { me, others } = latest.current.view();
-      const { lit: litNow, here: hereNow } = latest.current;
+      const { lit: litNow, here: hereNow, selected: chosen } = latest.current;
       refreshPlate();
 
-      // Opens on the whole world, so that the citadel you're heading for is in view from the first moment.
+      // Opens on the whole world, so that the arena you're heading for is in view from the first moment.
       opened = true;
       bindScope();
       placeCursor(false, me);
@@ -1266,13 +1427,14 @@ export function WorldMap({
       context.drawImage(layer, 0, 0);
 
       const metersScale = (fit * camera.zoom) / ratio;
+      drawGate(time);
       if (sprites) {
         const nameFade = smooth(NAMES_FROM - 0.4, NAMES_FROM + 0.4, metersScale);
         for (const grace of MAP.graces) {
           if (!litNow.includes(grace.id)) continue;
           const x = screenX(grace.x);
           const y = screenY(grace.z);
-          const bright = grace.id === hereNow || grace.id === hover || grace.id === pad.target;
+          const bright = grace.id === hereNow || grace.id === hover || grace.id === pad.target || grace.id === chosen;
           const pulse = 0.72 + 0.28 * Math.sin(time / 620 + grace.id * 1.7);
           const glowSize = sprites.glow.width * (bright ? 1.25 : 0.9) * (0.94 + 0.08 * pulse);
           context.globalCompositeOperation = 'screen';
@@ -1281,9 +1443,34 @@ export function WorldMap({
           context.globalCompositeOperation = 'source-over';
           context.globalAlpha = 1;
           const mark = sprites.grace;
+          if (grace.boss) {
+            // The arena's grace wears a crimson ring: it takes you into the fight.
+            context.beginPath();
+            context.arc(x, y, mark.width * 0.62, 0, Math.PI * 2);
+            context.strokeStyle = HALO;
+            context.lineWidth = 3.4 * ratio;
+            context.stroke();
+            context.strokeStyle = 'rgba(214, 84, 60, 0.95)';
+            context.lineWidth = 1.4 * ratio;
+            context.stroke();
+          }
           context.drawImage(mark, Math.round(x - mark.width / 2), Math.round(y - mark.height / 2));
-          // The controller's name plate already names the grace under the cursor.
-          const shown = grace.id === pad.target && getInputDevice() !== 'keyboard' ? 0 : bright ? 1 : nameFade;
+          if (grace.id === chosen) {
+            // The chosen grace: a slow gold ring, so it stays clear while the cursor moves on.
+            const radius = mark.width * (0.86 + 0.05 * Math.sin(time / 380));
+            context.beginPath();
+            context.arc(x, y, radius, 0, Math.PI * 2);
+            context.strokeStyle = HALO;
+            context.lineWidth = 4 * ratio;
+            context.stroke();
+            context.strokeStyle = 'rgba(246, 226, 168, 0.95)';
+            context.lineWidth = 1.6 * ratio;
+            context.stroke();
+          }
+          // The controller's name plate already names the grace under the cursor, and a region's own big name
+          // (the spawn grace shares its clearing's name) says it while it shows.
+          const sameAsRegion = REGIONS.some((region) => region.lines.join(' ') === grace.name) ? 1 - regionFade(metersScale) : 1;
+          const shown = grace.id === pad.target && getInputDevice() !== 'keyboard' ? 0 : bright ? 1 : nameFade * sameAsRegion;
           if (shown > 0) {
             const name = sprites.graces.get(grace.id);
             if (name) {
@@ -1390,7 +1577,11 @@ export function WorldMap({
       }
       const { x, y } = toCanvas(event);
       const picked = graceAt(x, y, true);
-      if (picked !== null) latest.current.onPick?.(picked);
+      if (picked === null) return;
+      const { onPick: pick, onSelect: select, selected: chosen, here: hereNow } = latest.current;
+      if (!select) pick?.(picked);
+      else if (picked === chosen && picked !== hereNow && pick) pick(picked);
+      else select(picked);
     };
 
     const onPointerLeave = () => {
@@ -1418,9 +1609,22 @@ export function WorldMap({
     void Promise.allSettled([document.fonts.load(`600 20px ${DISPLAY_FONT}`), document.fonts.ready]).then(() => {
       if (unmounted) return;
       fontsReady = true;
-      sprites = makeSprites(ratio);
+      freeSprites(sprites);
+      sprites = makeSprites(ratio, skull);
       layerStale = true;
     });
+
+    loadSkull().then(
+      (image) => {
+        if (unmounted) return;
+        skull = image;
+        if (sprites && !sprites.skull) {
+          sprites.skull = skullSprite(sprites.ratio, image);
+          layerStale = true;
+        }
+      },
+      () => undefined,
+    );
 
     loadPainting().then(
       (bitmap) => {
@@ -1481,7 +1685,11 @@ export function WorldMap({
     { button: 'rightStick', label: 'Next grace' },
     { button: 'triggers', label: 'Zoom' },
     ...(padFindMe ? [{ button: 'x' as const, label: 'Find me' }] : []),
-    ...(onPick ? [{ button: 'confirm' as const, label: 'Travel' }] : []),
+    ...(onSelect
+      ? [{ button: 'confirm' as const, label: target && target.id === selected && target.id !== here ? 'Travel' : 'Choose' }]
+      : onPick
+        ? [{ button: 'confirm' as const, label: 'Travel' }]
+        : []),
     ...(padTabs ? [{ button: 'tabs' as const, label: 'Switch tab' }] : []),
     { button: 'back', label: 'Back' },
   ];
@@ -1502,9 +1710,14 @@ export function WorldMap({
       {padOn && target && (
         <div ref={plaqueRef} className="world-map__plaque" aria-live="polite">
           <strong className="world-map__plaque-name">{target.name}</strong>
+          {target.boss && <span className="map-tag world-map__plaque-tag">Boss arena</span>}
           <span className="world-map__plaque-action">
             {target.id === here ? (
-              'You are resting here'
+              'You are here'
+            ) : onSelect ? (
+              <>
+                <PadGlyph button="confirm" /> {target.id === selected ? 'Travel here' : 'Choose'}
+              </>
             ) : onPick ? (
               <>
                 <PadGlyph button="confirm" /> Travel here
@@ -1529,6 +1742,8 @@ export function WorldMapLegend() {
       <li><span className="world-map__mark world-map__mark--me" /> You</li>
       <li><span className="world-map__mark world-map__mark--grace" /> Binary Grace you have found</li>
       <li><span className="world-map__mark world-map__mark--player" /> Other players</li>
+      <li><span className="world-map__mark world-map__mark--arena" /> Boss arena</li>
+      <li><span className="world-map__mark world-map__mark--mist" /> Golden mist</li>
       <li><span className="world-map__mark world-map__mark--unexplored" /> Not yet explored</li>
       {/* A controller has the hint bar along the bottom instead. */}
       {device === 'keyboard' && <li className="world-map__hint">Scroll to zoom, drag to move</li>}

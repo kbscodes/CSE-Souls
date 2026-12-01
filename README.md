@@ -4,7 +4,7 @@ A cooperative dark fantasy RPG played in the browser. CSE 312 team project at th
 
 **Team:** Tabshir Khandaker, Kristian Schuchman and Ryan Chan.
 
-**Deployed app:** _add the link here once it is deployed (required for Objective 1)._
+**Deployed app:** <https://csesouls.rocks>
 
 ## Run it
 
@@ -18,26 +18,23 @@ Plain `docker compose up` reuses images it has already built. After pulling or c
 
 ## Project status
 
-The game is in active development, and the project deadline is December 1, 2026.
+The game is a small playable demo: a spawn clearing, woods all around, and one straight path to the arena of Hartlof The Bull.
 
 | Area | State |
 |---|---|
-| Accounts, profiles, avatars, leaderboard, achievements pages | Working and tested |
-| Separate auth service, deployment config, security hardening | Working and tested locally. Not deployed yet. |
-| Character creation and multiplayer movement | Working and tested |
-| Website art | Working |
-| Combat, creatures, chests, Binary Dust, potions, death and respawn | Server code written. Being finished and tested. |
-| Forest, castle and the rest of the map | Being finished. Not connected to the game yet. |
-| Hit effects, camera effects, VHS filter, combat sounds | Being finished. Not connected to the game yet. |
-| Full-body attack animations for all 12 weapons | Being finished |
-| The Great Bull boss: moves, stance break, critical hits, impact frames, layered boss music | Built. Server tests written; the fight has not been played through or listened to yet. |
-| Village, graveyard, enemies other than animals, weapon loot, the final boss | Not started |
+| Accounts, profiles, avatars, leaderboard, achievements pages | Working |
+| Separate auth service, server-side sessions, security hardening | Working, deployed at <https://csesouls.rocks> |
+| Character creation, multiplayer movement, combat, death and respawn | Working |
+| The woods map, Binary Graces, map travel from anywhere outside fights | Working |
+| Light and heavy attacks for every weapon, effects, impact frames, sounds | Working |
+| Fog gate, arena fight that scales with the number of players, Hartlof The Bull and its awakening | Working |
+| Ten save slots with delete, Level Up at graces, Settings | Working |
 
 ## What exists now
 
 **Accounts.** Register, log in and log out. Each player has a profile at `/character` and a public page at `/players/<username>`. The site also has `/leaderboard`, `/achievements` and `/credits`. A profile picture can be an upload, a built-in emblem, a generated avatar or a GitHub picture.
 
-**Class selection and customization at `/create`.** A new account goes here first. There are four classes (Juggernaut, Duelist, Mage, Ranger), each with its own starting stats. The player then picks a body (male or female), skin tone, hair style, hair color, beard (male bodies only), clothing color, leather and armor color, and one of three starting weapons, and turns the hood and shoulder armor on or off. The character can be changed again later while the game is in early development.
+**Class selection and customization at `/create`.** A new account goes here first. There are four classes (Juggernaut, Duelist, Mage, Ranger), each with its own starting stats. The player then picks a body (male or female), skin tone, hair style, hair color, beard (male bodies only), clothing color, leather and armor color, and, for the Mage only, one of three weapons (the other classes each have one: the Juggernaut a war hammer, the Duelist a katana, the Ranger a longbow), and turns the hood and shoulder armor on or off. The character can be changed again later while the game is in early development.
 
 **Characters.** Players are normally proportioned humans, about 1.75 units tall, built from Quaternius's CC0 packs. Bodies, outfits, hair and animations all share one 65-bone skeleton, so a character is a choice of which parts to show. The free outfit tier only has Ranger and Peasant clothes, so there is no plate armor or robes yet. Weapons are real models from two CC0 packs, attached to the hand bones. See [Rebuilding the models](#rebuilding-the-models).
 
@@ -51,14 +48,19 @@ The game is in active development, and the project deadline is December 1, 2026.
 | `Space` | Jump |
 | `C` | Dodge roll |
 | Left click | Attack. Next to a stunned boss's head, a critical hit |
+| Right click or `F` (controller: R2 / RT) | Heavy attack. Hold to charge it |
 | `1` or `Numpad 1` | Drink a healing potion |
 | `E` | Open a chest, or rest at a Binary Grace |
 | `Q` or middle mouse button | Lock on to a target, or let go |
-| `M` | World map |
+| `M` (controller: Share / View) | World map. Pick a lit grace to travel there, from anywhere but a boss fight |
 | Scroll | Camera distance |
-| `Esc` | Pause |
+| `Esc` | Pause, and Settings |
 
-**Binary Graces.** Golden lights around the map, one for each area. Walking near one lights it for good on that save, and `E` beside it sits you down, in one of eight seats so that a group can share it. Sitting refills health, magic, stamina and potions and makes that grace your way back when you fall. A hunter coming near stands you up, and so does moving or being hit. The menu there lets you spend Binary Dust to raise a stat (the cost is `upgradeCost(level)` in `shared/combat.ts`, a stat stops at 40, and each raise adds a level), travel to any grace you have lit, see the world map, and change saves. Each account has 3 saves, and each one is a whole character with its own class, looks, stats, Binary Dust, lit graces and opened chests. The browser only ever asks: the server checks distance, resting, dust and ownership itself, and the upgrade is one atomic SQL update. The rules are in `shared/graces.ts` and `server/src/app/combat.ts`, the saves are in `server/migrations/003_saves.sql`, and the look is in `client/src/game/graces.ts`.
+**Binary Graces.** Golden lights around the map, one for each area. Walking near one lights it for good on that save, and `E` beside it sits you down, in one of eight seats so that a group can share it. Sitting refills health, magic, stamina and potions and makes that grace your way back when you fall. A hunter coming near stands you up, and so does moving or being hit. The grace menu has two entries. **Level Up** is one screen: your stats on the left with each value before and after, the cost and your Binary Dust on the right, and a confirm (the cost is `upgradeCost(level)` in `shared/combat.ts`, a stat stops at 40, and each raise adds a level). **Load Save** lists your saves and switches between them. Each account has up to 10 saves, and each one is a whole character with its own class, looks, stats, Binary Dust, lit graces and opened chests. A save can be deleted after a confirm that names the character; the save you are playing can't be. The browser only ever asks: the server checks distance, resting, dust and ownership itself, and the upgrade is one atomic SQL update. The rules are in `shared/graces.ts` and `server/src/app/combat.ts`, the saves are in `server/migrations/003_saves.sql` and `007_ten_saves.sql`, and the look is in `client/src/game/graces.ts`.
+
+**Map travel.** `M` opens the world map from anywhere. Pick a lit grace and confirm to travel there. The server checks that the grace is lit on your save, that you are alive, not in a boss fight, not walking through the fog and not mid-critical, and limits how often you can travel; the map says in plain words why travel is blocked. Travelling to the boss's grace during a fight puts you in the fight.
+
+**Heavy attacks.** Every weapon has a heavy attack, made of binary magic: right click or `F` (R2 / RT on a controller), held to charge it. It costs stamina and magic, and the server runs it with the same rules the browser predicts (`HEAVIES` in `shared/combat.ts`, `shared/sim.ts`). The Juggernaut's war hammer slams down a Bitquake, a ring of runes and cracks. The Duelist's katana throws Crescent Bit, a glowing wave that flies about 15 m and cuts everything in its path. The Ranger's longbow looses Piercing Bit, a shot that passes through several targets. The Mage's staff fires Binary Lance, a beam; the wand and tome send Bit Swarm, homing bolts; the quarterstaff spins Cipher Whirl around the caster. The strongest heavies play the dithered impact frames for the player who landed them.
 
 **Server-authoritative movement.** The server runs the game at 30 ticks per second and sends a snapshot every 2 ticks. Clients send inputs only (sequence number, direction, facing, and run, dodge, jump, potion and attack flags). The server never accepts a position from a client, and an input budget stops a client from moving faster than real time. On top of that, the browser uses three techniques:
 
@@ -70,7 +72,15 @@ The code is in `server/src/app/realtime.ts` and `client/src/game/net.ts`.
 
 **PS1 dither shader.** `client/src/game/psxRenderer.ts` draws the scene to a small render target, 240 to 300 pixels tall. A fragment shader then applies 4x4 Bayer ordered dithering and rounds each color channel to 32 levels. Materials also snap their vertices to a coarse screen grid, which gives the PS1 wobble. `/play` and `/create` both use this renderer.
 
-**The Great Bull.** Cinderhorn, the Great Bull, waits in a ring of standing stones at the end of a trail from the spawn (`shared/boss.ts`, `server/src/app/creatures.ts`). It swipes with its horns, charges, leaps, spits fireballs and, below half health, stomps out a ring you have to jump or roll through. Every move is shown on the ground before it lands. Each hit on it also fills a stance meter, the thin gold bar under its health. When the meter fills, its stance breaks: it collapses for a few seconds with a glowing weak point on its head. Attack from near its head then, and you do a critical hit instead of a normal swing: a 2.8 second move for your weapon, during which you can't be hurt and the blow lands for six times your damage. The server checks the stun, the distance, the angle and the line of sight itself, and only ever hears that you pressed attack. In the browser, the critical has its own camera, slow motion, black and white dithered impact frames and sounds (`client/src/game/fx/critical.ts`, `client/src/game/impactFrames.ts`). The boss music has three layers that come and go with the fight, drops away on a stance break and swells back on the critical's blow (`client/src/sound.ts`).
+**Hartlof The Bull.** The Professor of the Binary Arts waits in an arena behind a fog gate at the end of a straight path through the woods, with a grace by the entrance (`shared/boss.ts`, `server/src/app/creatures.ts`). He scales with the number of fighters. Every move is shown on the ground before it lands. Each hit on him also fills a stance meter, the thin gold bar under his health. When the meter fills, his stance breaks: he collapses for a few seconds with a glowing weak point on his head. Attack from near his head then, and you do a critical hit instead of a normal swing: a 2.8 second move for your weapon, during which you can't be hurt and the blow lands for six times your damage. The server checks the stun, the distance, the angle and the line of sight itself, and only ever hears that you pressed attack. In the browser, the critical has its own camera, slow motion, black and white dithered impact frames and sounds (`client/src/game/fx/critical.ts`, `client/src/game/impactFrames.ts`).
+
+At half health he awakens. He roars as binary dust gathers round him, launches straight up out of sight on a pillar of light, and a red-gold warning grows on the ground where he will land, with a rising whistle that leaves time to get out. He crashes down like a falling star: heavy damage in the middle, a knockback further out, and dithered impact frames for everyone in the fight. A glowing crater stays for the rest of the fight, and he fights on awakened, with a pulsing aura and a column of binary dust.
+
+**Boss music.** Made from "Five Armies" by Kevin MacLeod (see Credits) by `tools/build-boss-music-five-armies.py`: the track's climax, 114 BPM in F minor, cut on the bar lines into a seamless 12-bar loop. It plays in four layers that stay in sync (`client/src/sound.ts`): low and main (the climax, split at 160 Hz) from the start, taiko war drums from half health, and a harder phase-two layer after the awakening, with snare rolls, a sub boom on every downbeat, a choir and extra bite. The intro is the two bars that lead into the climax, and the boss's death plays the track's own final hit. It drops away on a stance break and swells back on the critical's blow.
+
+**Settings.** From the pause menu or the site header: graphics (quality preset, render scale, the retro VHS filter, field of view, an FPS counter), effects (screen shake, impact frames), audio (master, music and sound effects volume) and controls (mouse and controller sensitivity, invert Y, controller vibration). They are saved in the browser and apply at once. On a first visit, if the browser is drawing graphics without the graphics card, a notice explains how to turn hardware acceleration on, with a button to switch to low graphics.
+
+**Lock-on camera.** Locking on keeps your camera exactly as it was (distance, height and angle) and only turns it to keep the target in front, with at most a small tilt up at a tall target (`client/src/game/lockCamera.ts`).
 
 ### Still to come
 
@@ -138,7 +148,7 @@ The server gives each download request 6 seconds. Each redirect must be HTTPS to
 
 **Authentication.** Passwords are salted and hashed with bcrypt (cost 12). Login sets the JWT in a cookie with `HttpOnly`, `SameSite=Strict` and `Max-Age`, plus `Secure` when deployed. JWTs are signed with RS256 and expire after 12 hours by default (`JWT_TTL_SECONDS`). The app verifies them locally with the public key, pinned to RS256, so `alg: none`, HS256 confusion, bad signatures and expired tokens are all refused without a database lookup. Keys live on volumes, so sessions survive a restart.
 
-Logging out clears the cookie. A JWT cannot be revoked server-side without a lookup the assignment forbids, so a copied token stays valid until it expires. That is why the lifetime is limited.
+Each JWT also carries a random session id (`jti`). The auth service stores only its SHA-256 hash in a `sessions` table at login and registration (`server/migrations/006_sessions.sql`) and deletes that row on logout. The app still verifies every token's signature locally with the public key and takes the identity only from the verified token; the session row is a revocation check on top, for REST requests and the WebSocket handshake. Open game sockets whose session has ended are closed within a few seconds, so logging out really ends the session, even for a copied token. Expired rows are cleaned up periodically.
 
 **XSRF.** Every state-changing request needs a token in the `X-XSRF-Token` header. Before login it is a double-submit token from `/auth/xsrf`. After login it is a per-session random value signed into the JWT as the `xsrf` claim, which ties it to that user and ends with that session. `Origin` is checked as well, as an exact match against the `ALLOWED_ORIGINS` list.
 
@@ -263,11 +273,16 @@ in PowerShell, run `$env:RUN_REPLAY_INTEGRATION="1"` followed by
 
 ### Existing netcode and graphics work
 
-_This section is a draft. We recommend confirming with course staff that these features qualify before relying on it._
+**Category: Systems and Networking. Feature: game netcode**, made up of client-side prediction, server reconciliation and interpolation.
 
-**Planned feature: netcode**, made up of client-side prediction, server reconciliation and interpolation. The spec lists this as an example under Systems and Networking. Player movement already uses it; see [What exists now](#what-exists-now).
+- **Server authority.** The server runs the game at 30 ticks a second and sends snapshots 15 times a second. It alone decides positions, hits, damage and the boss.
+- **Client-side prediction.** The browser runs the same movement and combat code as the server (`shared/sim.ts`, `stepPlayer`), so your own character responds instantly instead of waiting a round trip.
+- **Server reconciliation.** Every input is numbered. When a snapshot arrives, the client drops the inputs the server has already applied and replays the rest from the server's position, so a wrong guess is corrected smoothly instead of snapping.
+- **Interpolation.** Other players and the boss are drawn a little in the past, between two received snapshots, so they move smoothly even though snapshots arrive only 15 times a second.
 
-**Also planned: WebGL rendering with custom PS1 shaders**, under Graphics and Interaction. Rendering uses Three.js on top of WebGL. The custom parts are the dither pass, the vertex snapping and the sky shader, in `client/src/game/psxRenderer.ts` and `client/src/game/world.ts`.
+It powers the Objective 3 feature directly: dodging the boss's attacks, rolling through hits and fighting next to other players only works because your own movement feels instant while everyone stays in sync.
+
+**Also: WebGL rendering with custom PS1 shaders** (Graphics and Interaction): the dither pass, vertex snapping, impact frames and the sky shader, in `client/src/game/psxRenderer.ts`, `client/src/game/impactFrames.ts` and `client/src/game/world.ts`.
 
 To see the netcode, log in with two accounts in separate browsers and open `/play` in both.
 
@@ -280,8 +295,8 @@ The course grades individual commits on the default branch, and "If a commit is 
 Made by Tabshir Khandaker, Kristian Schuchman and Ryan Chan.
 
 - **Music:** "Night Vigil" and "Ancient Rite" by Kevin MacLeod ([incompetech.com](https://incompetech.com)), licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Re-encoded for the web, with short fades added at each end.
-- **Boss music:** made from "Final Battle of the Dark Wizards" by Kevin MacLeod ([incompetech.com](https://incompetech.com)), licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Edited and layered into loops and short pieces by `tools/build-boss-music.py`.
-- **Sound effects:** website and most combat sounds generated with ElevenLabs. Check that the account's plan allows sharing them before this repo goes public. Others are from [Impact Sounds](https://kenney.nl/assets/impact-sounds), [RPG Audio](https://kenney.nl/assets/rpg-audio) and [Sci-fi Sounds](https://kenney.nl/assets/sci-fi-sounds) by Kenney, CC0. The boss and critical hit sounds are layered by `tools/build-crit-sfx.py`.
+- **Boss music:** made from "Five Armies" by Kevin MacLeod ([incompetech.com](https://incompetech.com)), licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), edited and layered into loops by `tools/build-boss-music-five-armies.py` (cut into a 12-bar loop, split into layers, with added war drums, snare, sub booms and a choir pad). The stun stinger and victory pieces are synthesized in code by the same script.
+- **Sound effects:** website and most combat sounds generated with ElevenLabs. Check that the account's plan allows sharing them before this repo goes public. Others are from [Impact Sounds](https://kenney.nl/assets/impact-sounds), [RPG Audio](https://kenney.nl/assets/rpg-audio) and [Sci-fi Sounds](https://kenney.nl/assets/sci-fi-sounds) by Kenney, CC0. The boss and critical hit sounds are layered by `tools/build-crit-sfx.py`. The heavy attack and awakening sounds are synthesized in code by `tools/build-heavy-sfx.py` and `tools/build-awaken-sfx.py`.
 - **Animals:** [Ultimate Animated Animal Pack](https://quaternius.com/packs/ultimateanimatedanimals.html) by Quaternius, CC0.
 - **World:** Quaternius, Kenney, chilly_durango, Screaming Brain Studios and others. Details are in `client/public/models/LICENSES.txt` and on the `/credits` page.
 - **Characters:** [Universal Base Characters](https://quaternius.itch.io/universal-base-characters) and [Modular Character Outfits - Fantasy](https://quaternius.itch.io/modular-character-outfits-fantasy) by Quaternius, [CC0](https://creativecommons.org/publicdomain/zero/1.0/). Parts were combined onto one skeleton, with polygon counts and textures reduced.

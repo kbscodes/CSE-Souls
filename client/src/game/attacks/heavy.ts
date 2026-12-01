@@ -1,4 +1,5 @@
-import type { AttackKey, CriticalMoves, Pose, Vec3, WeaponMoves } from './types';
+import { HeavyId } from '../../../../shared/combat';
+import { heavyTimeline, type AttackKey, type CriticalMoves, type HeavyMoves, type Pose, type Vec3, type WeaponMoves } from './types';
 
 /*
  * Heavy weapons: both hands low on a very long haft, swung with the whole body. The weapon is the heavy
@@ -379,6 +380,74 @@ const HAMMER_CRITICAL: CriticalMoves = {
   ],
 };
 
+
+/*
+ * Bitquake, the hammer's heavy. A deep two-handed hoist until the hammer stands straight up over the head with
+ * its head high behind, a trembling hold there with the knees sinking as it charges, then the whole body folds
+ * and slams it into the floor a long step ahead. It stays down while the body bows over it, and is hauled back up.
+ */
+const QUAKE = heavyTimeline(HeavyId.Bitquake);
+const QUAKE_HIGH: Vec3 = [0.06, 0.8, -0.6];
+const QUAKE_FLOOR: Vec3 = [-0.07, -0.04, 1];
+
+const HAMMER_BITQUAKE: HeavyMoves = {
+  // Grip, hips and head tremble by up to this much at a full charge.
+  chargeShake: 0.014,
+  // Charging sinks the knees and arches the back further under the hammer.
+  chargedPose: { hips: [0.01, 0.34, -0.06], lean: -0.36, grip: [0.05, 0.55, -0.05], ...aim([0.08, 0.74, -0.67]) },
+  marks: { gather: QUAKE.windup(0.22), hoist: QUAKE.windup(0.5), peak: QUAKE.hold, swing: QUAKE.release(0.45), slam: QUAKE.hit, free: QUAKE.recover(0.45) },
+  keys: [
+    // Gather: the knees load and the hands start up, the head still low in front. The front foot lightens to step wide.
+    { at: QUAKE.windup(0.22), grip: [0.12, -0.15, 0.38], ...aim([0, 0.1, 0.99]), turn: 0.5, lean: 0.3, hipTurn: 0.32, hipTilt: 0.04, hips: [0.04, 0.26, -0.02], footL: [-0.18, 0.2, 0.05] },
+    // One heave: the hammer comes up in front of the face while the front foot steps out wide.
+    { at: QUAKE.windup(0.5), ease: 'linear', grip: [0.12, 0.16, 0.3], ...aim([0.08, 0.92, 0.38]), turn: 0.42, lean: -0.02, hipTurn: 0.24, hipTilt: 0, hips: [0.03, 0.2, -0.04], footL: [-0.23, 0.3, 0.12] },
+    // Up past the face, the back starting to arch, the foot planted wide.
+    { at: QUAKE.windup(0.78), ease: 'linear', grip: [0.08, 0.44, 0.08], ...aim([0.08, 0.9, -0.42]), turn: 0.24, lean: -0.24, hipTurn: 0.14, hipTilt: -0.08, hips: [0.02, 0.16, -0.05], footL: [-0.25, 0.36, 0], toeL: 0.12 },
+    // The hold: straight up at full stretch, the head high behind, knees bent and ready.
+    {
+      at: QUAKE.hold,
+      ease: 'easeOut',
+      hold: true,
+      grip: [0.05, 0.52, -0.02],
+      ...aim(QUAKE_HIGH),
+      turn: 0.12,
+      lean: -0.3,
+      hipTurn: 0.08,
+      hipTilt: -0.1,
+      hips: [0.01, 0.22, -0.04],
+      footL: [-0.25, 0.36, 0],
+      ...pivot(0.5, 0.02),
+    },
+    // The fold: hips go forward and down first, the hammer coming over the top, the front foot up for the stamp.
+    { at: QUAKE.release(0.45), ease: 'easeIn', grip: [0.04, 0.4, 0.3], ...aim([0.02, 0.98, 0.2]), turn: 0.04, lean: 0.28, hipTurn: 0, hipTilt: 0.12, hips: [0, 0.28, 0.2], footL: [-0.22, 0.58, 0.14], ...pivot(0.4, 0.06) },
+    // SLAM: the stamp, the chest over the front knee, the head flat on the floor a long step out.
+    {
+      at: QUAKE.hit,
+      ease: 'linear',
+      impact: true,
+      grip: [0, -0.42, 0.44],
+      ...aim(QUAKE_FLOOR),
+      turn: 0,
+      lean: 1,
+      hipTurn: -0.08,
+      hipTilt: 0.36,
+      hips: [0, 0.44, 0.34],
+      footL: [-0.22, 0.72, 0],
+      toeL: 0.1,
+      ...pivot(0.3, 0.08),
+    },
+    // The ground shakes the body down after it.
+    { at: QUAKE.recover(0.06), ease: 'easeOut', grip: [0, -0.4, 0.44], ...aim([-0.07, -0.01, 1]), lean: 1.06, hips: [0, 0.5, 0.36] },
+    { at: QUAKE.recover(0.22), grip: [0.005, -0.385, 0.43], ...aim([-0.08, -0.03, 1]), lean: 1.04, hips: [0, 0.48, 0.35] },
+    // The effort: the body straightens first, the hammer levered up off the floor by the butt.
+    { at: QUAKE.recover(0.45), grip: [0.08, -0.32, 0.4], ...aim([-0.12, -0.12, 0.98]), turn: 0.2, lean: 0.7, hipTurn: 0.05, hipTilt: 0.2, hips: [0, 0.34, 0.24], footL: [-0.22, 0.72, 0.06], ...pivot(0.4, 0.03) },
+    // Only then does the front foot let go and come home under the body.
+    { at: QUAKE.recover(0.68), ease: 'linear', grip: [0.1, -0.26, 0.4], ...aim([-0.13, -0.22, 0.96]), turn: 0.4, lean: 0.45, hipTurn: 0.2, hipTilt: 0.1, hips: [0.02, 0.26, 0.1], footL: [-0.19, 0.4, 0.14], ...pivot(0.6, 0) },
+    { at: QUAKE.recover(0.86), ease: 'linear', grip: [0.1, -0.22, 0.38], ...aim([-0.12, -0.25, 0.96]), turn: 0.42, lean: 0.38, hipTurn: 0.28, hipTilt: 0.07, hips: [0.025, 0.22, 0.03], footL: [-0.16, 0.18, 0.06] },
+    { ...HAMMER_IDLE, at: 1 },
+  ],
+};
+
 export const WAR_HAMMER: WeaponMoves = {
   idleClip: 'Idle_Loop',
   runClip: 'Jog_Fwd_Loop',
@@ -386,6 +455,7 @@ export const WAR_HAMMER: WeaponMoves = {
   stance: { idle: HAMMER_IDLE, walk: HAMMER_WALK, run: HAMMER_RUN },
   attacks: [{ keys: HAMMER_SLAM }, { keys: HAMMER_HAYMAKER }],
   critical: HAMMER_CRITICAL,
+  heavy: HAMMER_BITQUAKE,
 };
 
 /** The double axe rides on the shoulder, ready to come off it into a sweep. */

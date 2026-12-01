@@ -28,10 +28,11 @@ const CONTROLS: Array<{ action: InputAction; label: string; padLabel?: string }>
   { action: 'jump', label: 'Jump' },
   { action: 'roll', label: 'Dodge roll', padLabel: 'Dodge roll (tap)' },
   { action: 'attack', label: 'Attack' },
+  { action: 'heavy', label: 'Heavy attack (hold to charge)' },
   { action: 'lock', label: 'Lock on to an enemy' },
   { action: 'potion', label: 'Drink a healing potion' },
   { action: 'interact', label: 'Open a chest, or rest at a Binary Grace' },
-  { action: 'map', label: 'World map' },
+  { action: 'map', label: 'Map and travel' },
   { action: 'zoom', label: 'Camera distance' },
   { action: 'pause', label: 'Pause' },
 ];

@@ -75,6 +75,8 @@ interface Bolt {
   emit: number;
   blue: number;
   gold: number;
+  /** 0 for a plain bolt, up to 1 for a heavy's (Bit Swarm): wider streaks, a bigger head, more digits. */
+  bright: number;
 }
 
 interface Crescent {
@@ -293,7 +295,7 @@ export class ArcaneFx {
 
     for (let i = 0; i < MAX_BOLTS; i += 1) {
       this.bolts.push({
-        active: false, id: -1, x: 0, y: 0, z: 0, offX: 0, offZ: 0, dirX: 0, dirZ: 1, speed: 0, left: 0, target: 0, turn: 0, age: 0, phase: 0, emit: 0, blue: -1, gold: -1,
+        active: false, id: -1, x: 0, y: 0, z: 0, offX: 0, offZ: 0, dirX: 0, dirZ: 1, speed: 0, left: 0, target: 0, turn: 0, age: 0, phase: 0, emit: 0, blue: -1, gold: -1, bright: 0,
       });
     }
 
@@ -560,8 +562,11 @@ export class ArcaneFx {
 
   /* ---------- Bolts ---------- */
 
-  /** A bolt seeking a creature, or flying straight if target is 0. from is where it visibly leaves, usually the weapon tip. */
-  bolt(id: number, x: number, z: number, from: { x: number; y: number; z: number }, yaw: number, speed: number, range: number, target: number, turn: number): void {
+  /**
+   * A bolt seeking a creature, or flying straight if target is 0. from is where it visibly leaves, usually the weapon tip.
+   * bright (0 to 1, default 0) draws a heavy attack's bolt: pass 1 for a 'shot' with hv (Bit Swarm), 1.3 when fully charged.
+   */
+  bolt(id: number, x: number, z: number, from: { x: number; y: number; z: number }, yaw: number, speed: number, range: number, target: number, turn: number, bright = 0): void {
     let slot: Bolt | null = null;
     for (let i = 0; i < MAX_BOLTS; i += 1) {
       if (!this.bolts[i].active) {
@@ -585,8 +590,10 @@ export class ArcaneFx {
     slot.age = 0;
     slot.phase = rand(0, 6.283);
     slot.emit = 0;
-    slot.blue = this.ribbons.open(from.x, from.y, from.z, 0, 0.11, 0.42);
-    slot.gold = this.ribbons.open(from.x, from.y, from.z, 1, 0.085, 0.42);
+    slot.bright = Math.max(0, Math.min(1.5, Number.isFinite(bright) ? bright : 0));
+    const wide = 1 + 0.6 * slot.bright;
+    slot.blue = this.ribbons.open(from.x, from.y, from.z, 0, 0.11 * wide, 0.42);
+    slot.gold = this.ribbons.open(from.x, from.y, from.z, 1, 0.085 * wide, 0.42);
   }
 
   private stepBolt(p: Bolt, seconds: number): void {
@@ -646,15 +653,16 @@ export class ArcaneFx {
     s.ignoreFog = true;
     s.x = x; s.y = p.y; s.z = z;
     s.vx = vx; s.vz = vz;
-    s.size = 0.62;
-    s.endSize = 0.45;
+    const big = 1 + 0.5 * p.bright;
+    s.size = 0.62 * big;
+    s.endSize = 0.45 * big;
     s.life = 0.05;
     s.alpha = 0.42;
     s.fadeOut = 0.5;
     this.paint(s, BLUE_HOT, ARCANE_BLUE);
     this.pool.emit();
-    s.size = 0.18;
-    s.endSize = 0.14;
+    s.size = 0.18 * big;
+    s.endSize = 0.14 * big;
     s.alpha = 1;
     this.paint(s, ARCANE_WHITE, GOLD_HOT);
     this.pool.emit();
@@ -674,7 +682,7 @@ export class ArcaneFx {
       this.tint(s, Math.random() < 0.5);
       this.pool.emit();
     }
-    if (Math.random() < 0.035) this.digit(x, p.y, z, rand(-0.4, 0.4), rand(0, 0.5), rand(-0.4, 0.4), rand(0.25, 0.5));
+    if (Math.random() < 0.035 + 0.3 * p.bright) this.digit(x, p.y, z, rand(-0.4, 0.4), rand(0, 0.5), rand(-0.4, 0.4), rand(0.25, 0.5 + 0.3 * p.bright));
     if (Math.random() < 0.2) this.groundGlow(x, z, 1.5, 0.13, 0.2, ARCANE_BLUE);
   }
 

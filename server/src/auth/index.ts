@@ -16,11 +16,20 @@ import {
   JWT_ALGORITHM,
   JWT_AUDIENCE,
   JWT_ISSUER,
+  newSessionId,
   SESSION_COOKIE,
+  sessionIdHash,
   verifySessionToken,
 } from '../shared/jwt.js';
 import { log } from '../shared/logger.js';
-import { loginThrottle, passwordProblem, usernameProblem } from './credentials.js';
+import {
+  BcryptBusyError,
+  loginThrottle,
+  passwordProblem,
+  registerThrottle,
+  usernameProblem,
+  withBcrypt,
+} from './credentials.js';
 import { loadSigningKeys } from './keys.js';
 
 const PORT = Number(process.env.PORT ?? 3001);
@@ -30,6 +39,9 @@ const BCRYPT_COST = 12;
 const GUEST_XSRF_COOKIE = 'xsrf_guest';
 const GUEST_XSRF_TTL_MS = 60 * 60 * 1000;
 const PAGE_SHELL = path.resolve('public/index.html');
+const GUEST_XSRF_PATTERN = /^[0-9a-f]{64}$/;
+const SESSION_CLEANUP_MS = 10 * 60 * 1000;
+const BUSY_MESSAGE = 'The server is busy. Please try again in a moment.';
 
 // Compared against when a username does not exist, so a failed login takes the
 // same time either way and response timing cannot reveal which accounts exist.
@@ -45,7 +57,13 @@ const BASE_COOKIE: CookieOptions = {
 await prepareDatabase();
 const { privateKey, publicKey } = loadSigningKeys();
 
-function startSession(res: Response, user: { id: string; username: string }): void {
+/**
+ * Signs a new login and records it in the sessions table (by the SHA-256 of its random jti) before the cookie is
+ * set. If the row can't be written the error propagates to errorHandler: a 500 and no cookie, so there is never a
+ * token in a browser that logging out couldn't end. Returns the jti for the request log.
+ */
+async function startSession(res: Response, user: { id: string; username: string }): Promise<string> {
+  const jti = newSessionId();
   const token = jwt.sign(
     { username: user.username, xsrf: randomBytes(32).toString('hex') },
     privateKey,
@@ -55,18 +73,33 @@ function startSession(res: Response, user: { id: string; username: string }): vo
       issuer: JWT_ISSUER,
       audience: JWT_AUDIENCE,
       expiresIn: JWT_TTL_SECONDS,
+      jwtid: jti,
     },
+  );
+  await pool.query(
+    'INSERT INTO sessions (jti_hash, user_id, expires_at) VALUES ($1, $2, NOW() + make_interval(secs => $3))',
+    [sessionIdHash(jti), user.id, JWT_TTL_SECONDS],
   );
   res.cookie(SESSION_COOKIE, token, { ...BASE_COOKIE, maxAge: JWT_TTL_SECONDS * 1000 });
   // A pre-login token must not outlive the login it protected.
   res.clearCookie(GUEST_XSRF_COOKIE, BASE_COOKIE);
+  return jti;
 }
 
-/** Double-submit check: only same-origin JavaScript could read the token from /auth/xsrf. */
+/**
+ * Double-submit check: only same-origin JavaScript could read the token from /auth/xsrf. Both values must also
+ * have the exact shape /auth/xsrf issues, so a cookie planted some other way (an empty or chosen value) never passes.
+ */
 function requireGuestXsrf(req: Request, res: Response, next: () => void): void {
   const cookieToken = req.cookies[GUEST_XSRF_COOKIE];
   const headerToken = req.header(XSRF_HEADER);
-  if (!cookieToken || !headerToken || !safeEqual(cookieToken, headerToken)) {
+  if (
+    !cookieToken ||
+    !headerToken ||
+    !GUEST_XSRF_PATTERN.test(cookieToken) ||
+    !GUEST_XSRF_PATTERN.test(headerToken) ||
+    !safeEqual(cookieToken, headerToken)
+  ) {
     res.status(403).json({ error: 'This form expired. Please try again.' });
     return;
   }
@@ -91,8 +124,9 @@ app.get('/logout', (_req, res) => {
   res.redirect(303, '/');
 });
 
-app.get('/auth/xsrf', (req, res) => {
-  const token = req.cookies[GUEST_XSRF_COOKIE] ?? randomBytes(32).toString('hex');
+// A fresh token every call: the cookie's old value is never echoed back, so a planted cookie can't be adopted.
+app.get('/auth/xsrf', (_req, res) => {
+  const token = randomBytes(32).toString('hex');
   res.cookie(GUEST_XSRF_COOKIE, token, { ...BASE_COOKIE, maxAge: GUEST_XSRF_TTL_MS });
   res.setHeader('Cache-Control', 'no-store');
   res.json({ token });
@@ -109,7 +143,23 @@ app.post('/register', rejectCrossOrigin, requireGuestXsrf, parseJson, async (req
     return;
   }
 
-  const passwordHash = await bcrypt.hash(password as string, BCRYPT_COST);
+  const ip = req.ip ?? 'unknown';
+  if (registerThrottle.isBlocked(ip)) {
+    log('warn', 'register_throttled', { ip: req.ip });
+    res.status(429).json({ error: 'Too many new accounts from this network. Try again later.' });
+    return;
+  }
+  registerThrottle.recordAttempt(ip);
+
+  let passwordHash: string;
+  try {
+    passwordHash = await withBcrypt(() => bcrypt.hash(password as string, BCRYPT_COST));
+  } catch (error) {
+    if (!(error instanceof BcryptBusyError)) throw error;
+    log('warn', 'bcrypt_busy', { ip: req.ip, route: 'register' });
+    res.status(503).json({ error: BUSY_MESSAGE });
+    return;
+  }
   const { rows } = await pool.query<{ id: string; username: string }>(
     `INSERT INTO users (username, password_hash) VALUES ($1, $2)
      ON CONFLICT (LOWER(username)) DO NOTHING
@@ -123,8 +173,8 @@ app.post('/register', rejectCrossOrigin, requireGuestXsrf, parseJson, async (req
     return;
   }
 
-  startSession(res, user);
-  req.auth = { sub: user.id, username: user.username, xsrf: '', exp: 0 };
+  const jti = await startSession(res, user);
+  req.auth = { sub: user.id, username: user.username, xsrf: '', exp: 0, jti };
   log('info', 'register_ok', { ip: req.ip, username: user.username });
   res.status(201).json({ user });
 });
@@ -156,7 +206,18 @@ app.post('/login', rejectCrossOrigin, requireGuestXsrf, parseJson, async (req, r
   );
   const user = rows[0];
   // Compare a truncated copy so an overlong password fails the same way as a wrong one.
-  const matches = await bcrypt.compare(password.slice(0, 200), user?.password_hash ?? DUMMY_PASSWORD_HASH);
+  let matches: boolean;
+  try {
+    matches = await withBcrypt(() =>
+      bcrypt.compare(password.slice(0, 200), user?.password_hash ?? DUMMY_PASSWORD_HASH),
+    );
+  } catch (error) {
+    if (!(error instanceof BcryptBusyError)) throw error;
+    // The attempt stays counted: clearing it here would let a flood of logins reset the brute-force throttle.
+    log('warn', 'bcrypt_busy', { ip: req.ip, route: 'login' });
+    res.status(503).json({ error: BUSY_MESSAGE });
+    return;
+  }
   if (!user || !matches) {
     log('info', 'login_failed', { ip: req.ip });
     res.status(401).json({ error: 'Incorrect username or password.' });
@@ -164,13 +225,13 @@ app.post('/login', rejectCrossOrigin, requireGuestXsrf, parseJson, async (req, r
   }
 
   loginThrottle.clear(username, ip);
-  startSession(res, user);
-  req.auth = { sub: user.id, username: user.username, xsrf: '', exp: 0 };
+  const jti = await startSession(res, user);
+  req.auth = { sub: user.id, username: user.username, xsrf: '', exp: 0, jti };
   log('info', 'login_ok', { ip: req.ip, username: user.username });
   res.json({ user: { id: user.id, username: user.username } });
 });
 
-app.post('/logout', rejectCrossOrigin, (req, res) => {
+app.post('/logout', rejectCrossOrigin, async (req, res) => {
   const claims = verifySessionToken(req.cookies[SESSION_COOKIE], publicKey);
   if (claims) {
     const headerToken = req.header(XSRF_HEADER);
@@ -179,6 +240,23 @@ app.post('/logout', rejectCrossOrigin, (req, res) => {
       return;
     }
     req.auth = claims;
+    // Deleting the row is what ends the login everywhere: the app refuses the token within a few seconds, open game
+    // sockets included. If it fails, keep the cookie so the player can retry, rather than look logged out while the
+    // token still works.
+    try {
+      await pool.query('DELETE FROM sessions WHERE jti_hash = $1 AND user_id = $2', [
+        sessionIdHash(claims.jti),
+        claims.sub,
+      ]);
+    } catch (error) {
+      log('error', 'logout_failed', {
+        ip: req.ip,
+        username: claims.username,
+        message: error instanceof Error ? error.message : String(error),
+      });
+      res.status(500).json({ error: 'Logging out did not finish. Please try again.' });
+      return;
+    }
     log('info', 'logout_ok', { ip: req.ip, username: claims.username });
   }
   res.clearCookie(SESSION_COOKIE, BASE_COOKIE);
@@ -188,6 +266,17 @@ app.post('/logout', rejectCrossOrigin, (req, res) => {
 
 app.use(notFoundJson);
 app.use(errorHandler);
+
+// Expired rows can't let anyone in (every check also tests expires_at); this just keeps the table small.
+setInterval(() => {
+  pool.query('DELETE FROM sessions WHERE expires_at < NOW()').then(
+    (result) => {
+      if (result.rowCount) log('info', 'session_cleanup', { removed: result.rowCount });
+    },
+    (error: unknown) =>
+      log('warn', 'session_cleanup_failed', { message: error instanceof Error ? error.message : String(error) }),
+  );
+}, SESSION_CLEANUP_MS).unref();
 
 app.listen(PORT, () => {
   log('info', 'auth_server_listening', { port: PORT });

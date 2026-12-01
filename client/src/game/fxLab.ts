@@ -9,6 +9,11 @@ import { sound } from '../sound';
 import { PsxRenderer, applyVertexSnap } from './psxRenderer';
 import { IMPACT_PRESETS, ImpactSequencer, type ImpactPresetName } from './impactFrames';
 import { CRITICAL_SAMPLES, CriticalFx } from './fx/critical';
+import {
+  BOSS_MOVES, BOSS_MOVE_NAMES, BOSS_RADIUS as HARTLOFF_RADIUS, BossShotForm, fireballCount, forkOrbCount, rainMarkCount, type BossMoveName,
+} from '../../../shared/boss';
+import { steerToward } from '../../../shared/combat';
+import { ARENA } from '../../../shared/layout';
 
 /*
  * Development page for trying each effect, at /fx-lab.html on the Vite dev server. Same PS1 and
@@ -243,6 +248,12 @@ function shake(glitch: number, heavy: boolean, kill: boolean): void {
 
 let cameraAngle = 0;
 function placeCamera(): void {
+  if (bossView) {
+    const far = bossCameraFar;
+    camera.position.set(BOSS_AT.x + Math.sin(cameraAngle) * far, far * 0.62, BOSS_AT.z + Math.cos(cameraAngle) * far);
+    camera.lookAt(BOSS_AT.x, 1, BOSS_AT.z + 4);
+    return;
+  }
   if (critView) {
     camera.position.set(3.2 + Math.sin(cameraAngle) * 9.5, 2.3, Math.cos(cameraAngle) * 9.5);
     camera.lookAt(3.2, 1.5, 0);
@@ -269,6 +280,7 @@ function step(seconds: number): void {
     critModel.root.position.copy(critModel.criticalRootOffset(critOffset));
   }
   critFx.update(seconds, scaled);
+  stepBoss(scaled);
   fx.update(scaled);
   if (runLeft > 0 && model) {
     runLeft -= scaled;
@@ -295,6 +307,227 @@ function step(seconds: number): void {
     }
   }
   psx.render(scene, camera, seconds);
+}
+
+/*
+ * The boss's moves, played at the arena on a stand-in boss and a stand-in player who walks a circle in front of
+ * it. Each button runs a move the way the server would: the tell, then the hit after the windup, and whatever
+ * follows (shots, marks, the well's collapse, the dive's aims), all sized from BOSS_MOVES.
+ */
+const BOSS_AT: { x: number; z: number } = { x: ARENA.x, z: ARENA.z };
+const BOSS_ID = 9001;
+let bossView = false;
+let bossCameraFar = 34;
+let bossPhase = 1;
+let bossClock = 0;
+let bossShotId = 5000;
+const bossTimers: { at: number; run: () => void }[] = [];
+const dummyAt: { x: number; z: number } = { x: BOSS_AT.x, z: BOSS_AT.z + 12 };
+let dummyAngle = 0;
+let dummyMoving = true;
+let wellUntil = -1;
+const wellAt = { x: 0, z: 0 };
+interface LabOrb { id: number; x: number; z: number; dirX: number; dirZ: number; speed: number; age: number; turn: number; form: number; left: number }
+const labOrbs: LabOrb[] = [];
+const labSteer = { x: 0, z: 0 };
+
+const arenaGround = new THREE.Mesh(new THREE.PlaneGeometry(90, 90, 30, 30), groundMaterial);
+arenaGround.rotation.x = -Math.PI / 2;
+arenaGround.position.set(BOSS_AT.x, 0, BOSS_AT.z);
+scene.add(arenaGround);
+const bossDummy = new THREE.Group();
+const bossBody = new THREE.Mesh(new THREE.BoxGeometry(2.8, 3.2, 6), new THREE.MeshLambertMaterial({ color: 0x1c1820 }));
+bossBody.position.y = 1.9;
+bossDummy.add(bossBody);
+const bossHead = new THREE.Mesh(new THREE.BoxGeometry(1.6, 1.6, 1.6), new THREE.MeshLambertMaterial({ color: 0x2a2230 }));
+bossHead.position.set(0, 3, HARTLOFF_RADIUS * 0.85);
+bossDummy.add(bossHead);
+bossDummy.position.set(BOSS_AT.x, 0, BOSS_AT.z);
+scene.add(bossDummy);
+const dummy = new THREE.Mesh(new THREE.CylinderGeometry(0.35, 0.35, 1.8, 10), new THREE.MeshLambertMaterial({ color: 0x9aa0b0 }));
+scene.add(dummy);
+
+function later(seconds: number, run: () => void): void {
+  bossTimers.push({ at: bossClock + seconds, run });
+}
+
+const followDummy = () => dummyAt;
+
+function bossYaw(): number {
+  return Math.atan2(dummyAt.x - BOSS_AT.x, dummyAt.z - BOSS_AT.z);
+}
+
+function launch(form: number, x: number, z: number, yaw: number, speed: number, range: number, radius: number, turn: number, life: number): void {
+  const id = ++bossShotId;
+  fx.boss.shot(id, x, z, yaw, speed, range, radius, form, turn > 0 ? followDummy : null, turn);
+  labOrbs.push({ id, x, z, dirX: Math.sin(yaw), dirZ: Math.cos(yaw), speed, age: 0, turn, form, left: Math.min(range, speed * life) });
+}
+
+/** Runs one move: its tell, its hit after the windup, and what follows the hit. */
+function bossMove(move: BossMoveName): void {
+  const yaw = bossYaw();
+  const spec = BOSS_MOVES[move];
+  const windup = spec.windupSeconds;
+  const { x, z } = BOSS_AT;
+  let tx = dummyAt.x;
+  let tz = dummyAt.z;
+  if (move === 'leap') {
+    tx = dummyAt.x;
+    tz = dummyAt.z;
+  }
+  fx.boss.tell(BOSS_ID, move, x, z, yaw, tx, tz, windup, move === 'meteorDive' ? followDummy : undefined);
+  bossDummy.rotation.y = yaw;
+  if (move === 'meteorDive') {
+    const { lockSeconds, crouchSeconds } = BOSS_MOVES.meteorDive;
+    for (let t = crouchSeconds; t < windup - lockSeconds; t += 0.25) later(t, () => fx.boss.aimAt(BOSS_ID, move, dummyAt.x, dummyAt.z));
+    later(windup - lockSeconds, () => {
+      tx = dummyAt.x;
+      tz = dummyAt.z;
+      fx.boss.aimAt(BOSS_ID, move, tx, tz);
+    });
+    later(crouchSeconds + 0.3, () => { bossDummy.visible = false; });
+  }
+  if (move === 'ascend') {
+    // The awakening: the gather, then the launch and the warning at the stand-in player, then the crash there.
+    const { gatherSeconds, impactRadius, outerRadius } = BOSS_MOVES.ascend;
+    later(gatherSeconds, () => {
+      tx = dummyAt.x;
+      tz = dummyAt.z;
+      fx.boss.launch(BOSS_ID, x, z, tx, tz, windup - gatherSeconds, impactRadius, outerRadius);
+      sound.bossAwakenLaunch({ x, z });
+      sound.bossAwakenFall({ x: tx, z: tz }, windup - gatherSeconds);
+      bossDummy.visible = false;
+    });
+  }
+  later(windup, () => {
+    const hitX = move === 'leap' || move === 'meteorDive' || move === 'ascend' ? tx : x;
+    const hitZ = move === 'leap' || move === 'meteorDive' || move === 'ascend' ? tz : z;
+    if (move === 'ascend') {
+      bossDummy.visible = true;
+      bossDummy.position.set(hitX, 0, hitZ);
+      later(BOSS_MOVES.ascend.recoverSeconds, () => bossDummy.position.set(BOSS_AT.x, 0, BOSS_AT.z));
+      bossPhase = 2;
+      fx.boss.setPhase(BOSS_ID, 2);
+    }
+    if (move === 'meteorDive') {
+      bossDummy.visible = true;
+      bossDummy.position.set(hitX, 0, hitZ);
+      later(BOSS_MOVES.meteorDive.recoverSeconds, () => bossDummy.position.set(BOSS_AT.x, 0, BOSS_AT.z));
+      camFx.yourHit(0, { heavy: true, kill: true });
+    }
+    fx.boss.hit(BOSS_ID, move, hitX, hitZ, yaw, 5.3);
+    if (move === 'fireballs') {
+      const { spreadDegrees, speed, range, radius } = BOSS_MOVES.fireballs;
+      const count = fireballCount(bossPhase);
+      for (let i = 0; i < count; i += 1) {
+        const angle = yaw + THREE.MathUtils.degToRad((i - (count - 1) / 2) * spreadDegrees);
+        launch(BossShotForm.Fire, x + Math.sin(yaw) * HARTLOFF_RADIUS * 0.8, z + Math.cos(yaw) * HARTLOFF_RADIUS * 0.8, angle, speed, range, radius, 0, 99);
+      }
+    } else if (move === 'gravityWell') {
+      const { pullSeconds, blastRadius } = BOSS_MOVES.gravityWell;
+      wellAt.x = x;
+      wellAt.z = z;
+      wellUntil = bossClock + pullSeconds;
+      later(pullSeconds, () => fx.boss.pulse(BOSS_ID, move, x, z, blastRadius));
+    } else if (move === 'binaryRain') {
+      const { markRadius, firstDelay, stagger } = BOSS_MOVES.binaryRain;
+      rain(rainMarkCount(1, bossPhase), firstDelay, stagger, markRadius);
+    } else if (move === 'forkBomb') {
+      const { orbSpeed, orbRange, orbRadius, orbTurnDegreesPerSecond, forkAfterSeconds } = BOSS_MOVES.forkBomb;
+      const count = forkOrbCount(4);
+      for (let i = 0; i < count; i += 1) {
+        const angle = yaw + THREE.MathUtils.degToRad((i - (count - 1) / 2) * 25);
+        launch(BossShotForm.ForkOrb, x + Math.sin(yaw) * HARTLOFF_RADIUS * 0.8, z + Math.cos(yaw) * HARTLOFF_RADIUS * 0.8, angle, orbSpeed, orbRange, orbRadius,
+          THREE.MathUtils.degToRad(orbTurnDegreesPerSecond), forkAfterSeconds);
+      }
+    }
+  });
+}
+
+/** A Binary Rain of count marks: the stand-in player's spot first, then random spots in the arena. */
+function rain(count: number, delay: number, stagger: number, radius: number): void {
+  const points: number[] = [Math.round(dummyAt.x * 10) / 10, Math.round(dummyAt.z * 10) / 10];
+  for (let i = 1; i < count; i += 1) {
+    const angle = Math.random() * Math.PI * 2;
+    const far = Math.sqrt(Math.random()) * 26;
+    points.push(Math.round((BOSS_AT.x + Math.cos(angle) * far) * 10) / 10, Math.round((BOSS_AT.z + Math.sin(angle) * far) * 10) / 10);
+  }
+  fx.boss.marks(BOSS_ID, points, delay, stagger, radius, (mx, mz) => sound.playGame('boss-fireball-hit', { x: mx, z: mz }));
+}
+
+function stepBoss(seconds: number): void {
+  bossClock += seconds;
+  for (let i = bossTimers.length - 1; i >= 0; i -= 1) {
+    if (bossTimers[i].at <= bossClock) {
+      const timer = bossTimers[i];
+      bossTimers.splice(i, 1);
+      timer.run();
+    }
+  }
+  if (dummyMoving) dummyAngle += seconds * 0.5;
+  dummyAt.x = BOSS_AT.x + Math.sin(dummyAngle) * 11;
+  dummyAt.z = BOSS_AT.z + 9 + Math.cos(dummyAngle) * 6;
+  if (wellUntil > bossClock) fx.boss.dragged(dummyAt.x, dummyAt.z, wellAt.x, wellAt.z);
+  dummy.position.set(dummyAt.x, 0.9, dummyAt.z);
+  for (let i = labOrbs.length - 1; i >= 0; i -= 1) {
+    const orb = labOrbs[i];
+    orb.age += seconds;
+    if (orb.turn > 0) {
+      steerToward(orb.dirX, orb.dirZ, dummyAt.x - orb.x, dummyAt.z - orb.z, orb.turn * seconds, labSteer);
+      orb.dirX = labSteer.x;
+      orb.dirZ = labSteer.z;
+    }
+    const step = Math.min(orb.left, orb.speed * seconds);
+    orb.x += orb.dirX * step;
+    orb.z += orb.dirZ * step;
+    orb.left -= step;
+    if (orb.left > 0) continue;
+    labOrbs.splice(i, 1);
+    if (orb.form === BossShotForm.ForkOrb) {
+      const { shardSpeed, shardRange, shardRadius, forkSpreadDegrees } = BOSS_MOVES.forkBomb;
+      fx.boss.shotEnd(orb.id, orb.x, orb.z, true);
+      const heading = Math.atan2(orb.dirX, orb.dirZ);
+      for (const side of [-1, 1]) {
+        launch(BossShotForm.ForkShard, orb.x, orb.z, heading + side * THREE.MathUtils.degToRad(forkSpreadDegrees), shardSpeed, shardRange, shardRadius, 0, 99);
+      }
+    } else {
+      fx.boss.shotEnd(orb.id, orb.x, orb.z);
+    }
+  }
+}
+
+const BOSS_EFFECTS: Record<string, () => void> = {};
+for (const name of BOSS_MOVE_NAMES) BOSS_EFFECTS[`boss-${name}`] = () => bossMove(name);
+BOSS_EFFECTS['boss-rain-34'] = () => rain(34, BOSS_MOVES.binaryRain.firstDelay, BOSS_MOVES.binaryRain.stagger, BOSS_MOVES.binaryRain.markRadius);
+BOSS_EFFECTS['boss-fizzle'] = () => {
+  bossMove('gravityWell');
+  later(BOSS_MOVES.gravityWell.windupSeconds + 0.8, () => {
+    // A stance break mid-pull: the server sends the collapse with radius 0.
+    bossTimers.length = 0;
+    wellUntil = -1;
+    fx.boss.clear(BOSS_ID);
+    fx.boss.pulse(BOSS_ID, 'gravityWell', BOSS_AT.x, BOSS_AT.z, 0);
+  });
+};
+BOSS_EFFECTS['boss-spawn'] = () => fx.boss.spawn(BOSS_ID, BOSS_AT.x, BOSS_AT.z);
+BOSS_EFFECTS['boss-roar'] = () => fx.boss.roar(BOSS_AT.x, BOSS_AT.z, bossYaw());
+BOSS_EFFECTS['boss-phase'] = () => {
+  bossPhase = bossPhase === 1 ? 2 : 1;
+  fx.boss.setPhase(BOSS_ID, bossPhase);
+};
+BOSS_EFFECTS['boss-reset'] = () => {
+  bossTimers.length = 0;
+  fx.boss.reset(BOSS_ID);
+  bossPhase = 1;
+  bossDummy.visible = true;
+  bossDummy.position.set(BOSS_AT.x, 0, BOSS_AT.z);
+};
+BOSS_EFFECTS['boss-hold'] = () => { dummyMoving = !dummyMoving; };
+BOSS_EFFECTS['boss-view'] = () => setBossView(!bossView);
+
+function setBossView(on: boolean): void {
+  bossView = on;
+  if (model) model.root.visible = !on;
 }
 
 /** Times a frame with a steady load of living particles, for the cost report. */
@@ -372,6 +605,18 @@ window.fxlab = {
   programs: () => psx.renderer.info.programs?.length ?? 0,
   /** Debug: where the impact sequencer is, for the contact-sheet script. */
   impactActive: () => psx.impact.active,
+  /** The boss moves panel: run a move, frame the arena, count draw calls. */
+  boss: {
+    EFFECTS: BOSS_EFFECTS,
+    move: bossMove,
+    rain,
+    view: setBossView,
+    setDistance: (far: number) => { bossCameraFar = far; },
+    setPhase: (phase: number) => { bossPhase = phase; fx.boss.setPhase(BOSS_ID, phase); },
+    hold: (still: boolean) => { dummyMoving = !still; },
+    calls: () => psx.renderer.info.render.calls,
+    marks: () => fx.boss.markCount,
+  },
 };
 
 const bar = document.getElementById('bar')!;
@@ -381,6 +626,20 @@ for (const name of Object.keys(EFFECTS)) {
   button.addEventListener('click', () => EFFECTS[name]());
   bar.append(button);
 }
+// The boss moves get their own row, in gold, under the rest.
+const bossBar = document.createElement('div');
+bossBar.style.cssText = 'flex-basis: 100%; display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px;';
+for (const name of Object.keys(BOSS_EFFECTS)) {
+  const button = document.createElement('button');
+  button.textContent = name;
+  button.style.borderColor = '#a8843c';
+  button.addEventListener('click', () => {
+    if (!bossView && name !== 'boss-view') setBossView(true);
+    BOSS_EFFECTS[name]();
+  });
+  bossBar.append(button);
+}
+bar.append(bossBar);
 
 // Live preview when a person is looking, off when the screenshot scripts drive step() themselves.
 if (!new URLSearchParams(location.search).has('manual')) {

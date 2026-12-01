@@ -14,6 +14,10 @@ import {
   CRITICAL_DAMAGE_MULTIPLIER,
   criticalDamage,
   inCritWindow,
+  bossMaxHealth,
+  bossStanceMax,
+  BOSS_EPITHET,
+  BOSS_FIGHT,
   packStance,
   packStunLeft,
 } from '../../shared/boss.js';
@@ -31,6 +35,7 @@ import {
   weaponFor,
 } from '../../shared/combat.js';
 import { CORPSE_SECONDS, CREATURE_BY_ID, CreatureState, MAX_ATTACKERS_PER_PLAYER } from '../../shared/creatures.js';
+import { ARENA } from '../../shared/layout.js';
 import { MAP } from '../../shared/mapData.js';
 import { GRACE_DISCOVER_RADIUS, GRACE_SEATS } from '../../shared/graces.js';
 import type { MapCamp, MapChest, MapGrace } from '../../shared/mapTypes.js';
@@ -102,7 +107,11 @@ interface Staged {
   camps: (kind: string, count: number) => MapCamp;
 }
 
-function stage(options: { camps?: MapCamp[]; chests?: MapChest[]; graces?: MapGrace[]; rollHigh?: boolean } = {}): Staged {
+function stage(
+  options: { camps?: MapCamp[]; chests?: MapChest[]; graces?: MapGrace[]; rollHigh?: boolean; origin?: { x: number; z: number } } = {},
+): Staged {
+  // Where moveTo, place and camps measure from: the most open spot, or (for the boss) its arena's centre.
+  const origin = options.origin ?? OPEN;
   const staged: Staged = {
     sent: [],
     credits: [],
@@ -155,16 +164,16 @@ function stage(options: { camps?: MapCamp[]; chests?: MapChest[]; graces?: MapGr
       return player;
     },
     moveTo(thing, dx, dz) {
-      thing.state.x = OPEN.x + dx;
-      thing.state.z = OPEN.z + dz;
+      thing.state.x = origin.x + dx;
+      thing.state.z = origin.z + dz;
     },
     place(creature, dx, dz) {
-      creature.x = OPEN.x + dx;
-      creature.z = OPEN.z + dz;
+      creature.x = origin.x + dx;
+      creature.z = origin.z + dz;
       creature.wanderX = creature.x;
       creature.wanderZ = creature.z;
     },
-    camps: (kind, count) => ({ kind, x: OPEN.x, z: OPEN.z, count, radius: 1 }),
+    camps: (kind, count) => ({ kind, x: origin.x, z: origin.z, count, radius: 1 }),
   };
   const world: World = new World(
     {
@@ -1892,14 +1901,21 @@ describe('performance', () => {
   });
 });
 
-/* The Great Bull boss. Each case leaves one move off cooldown and skips the wake-up, so it sees exactly one move. */
+/*
+ * CSE Hartloff, the boss. Each case stages it in the middle of its real arena, with players placed relative to that
+ * centre so they are inside it and so fighters. Each leaves one move off cooldown and skips the opening roar, so
+ * it sees exactly one move. test/arena.test.ts covers the arena's own rules and the newer moves.
+ */
 
 const BOSS_ENTRY = CREATURE_BY_ID.get('bull_boss')!;
+const ARENA_CENTRE = { x: ARENA.x, z: ARENA.z };
+let bossStage: Staged | null = null;
 
 function bossFight(): { staged: Staged; boss: Creature } {
-  const staged = stage({ camps: [staged_camp('bull_boss')] });
+  const staged = stage({ camps: [{ kind: 'bull_boss', x: ARENA.x, z: ARENA.z, count: 1, radius: 2 }], origin: ARENA_CENTRE });
   const boss = staged.world.field.creatures[0];
   staged.place(boss, 0, 0);
+  bossStage = staged;
   return { staged, boss };
 }
 
@@ -1909,11 +1925,13 @@ function onlyMove(boss: Creature, id: number): void {
   for (let index = 0; index < readyAt.length; index += 1) readyAt[index] = index === id ? 0 : Infinity;
 }
 
-/** As if it had just noticed this player, facing them. */
+/** As if its fight had already begun with this player, facing them: no roar, no opening wait. */
 function engage(boss: Creature, player: WorldPlayer): void {
+  boss.boss!.engaged = true;
+  // Everyone placed inside counts as a fighter from now on, as after a tick.
+  bossStage?.world.arena.step();
   boss.mode = Mode.Chase;
   boss.target = player;
-  boss.boss!.engaged = true;
   boss.yaw = Math.atan2(player.state.x - boss.x, player.state.z - boss.z);
 }
 
@@ -1940,28 +1958,38 @@ function jump(player: WorldPlayer): void {
   player.state.jumpTime = JUMP_SECONDS / 2;
 }
 
-describe('the Great Bull boss', () => {
-  it('is in the kinds list at the end, four times a bull, and waits in the middle of its arena', () => {
+describe('CSE Hartloff, the boss', () => {
+  it('is CSE Hartloff, at the end of the kinds list, four times a bull, awake in the middle of its arena', () => {
     assert.equal(BOSS_ENTRY.kind.behavior, 'boss');
+    assert.equal(BOSS_ENTRY.kind.name, 'CSE Hartloff');
+    assert.equal(BOSS_ENTRY.kind.health, bossMaxHealth(1));
+    assert.equal(BOSS_ENTRY.kind.respawnSeconds, BOSS_FIGHT.respawnSeconds);
+    assert.equal(BOSS_ENTRY.kind.leash, ARENA.leash);
+    assert.deepEqual([BOSS_ENTRY.kind.dustMin, BOSS_ENTRY.kind.dustMax], [150, 200]);
+    assert.ok(BOSS_EPITHET.length > 0);
     assert.equal(BOSS_ENTRY.index, CREATURE_BY_ID.size - 1);
-    const staged = stage({ camps: [{ kind: 'bull_boss', x: OPEN.x, z: OPEN.z, count: 1, radius: 2 }] });
-    const [boss] = staged.world.field.creatures;
+    const { staged, boss } = bossFight();
     assert.ok(boss.boss, 'it gets boss state');
     assert.deepEqual(staged.world.field.bosses, [boss]);
-    assert.ok(Math.hypot(boss.x - OPEN.x, boss.z - OPEN.z) < 0.01);
-    assert.equal(boss.mode, Mode.Sleep);
+    assert.ok(Math.hypot(boss.x - ARENA.x, boss.z - ARENA.z) < 0.01);
+    assert.equal(boss.mode, Mode.Idle, 'it never sleeps');
+    assert.equal(boss.maxHealth, BOSS_ENTRY.kind.health);
     assert.equal(stage().world.field.bosses.length, 0, 'a map without its camp has no boss and nothing breaks');
   });
 
-  it('wakes for a player in reach and tells its first move only after a pause', () => {
+  it('opens a fight with the first player inside: a roar, then its first move after the pause', () => {
     const { staged, boss } = bossFight();
     const player = staged.join('duelist', 0);
     staged.moveTo(player, 0, 5);
     onlyMove(boss, BossMove.Swipe);
-    staged.tick(TICK_RATE);
-    assert.ok(boss.boss!.engaged, 'it noticed the player');
+    const first = staged.tick();
+    assert.ok(boss.boss!.engaged, 'the fight began');
     assert.equal(boss.target, player);
-    staged.tick(TICK_RATE);
+    assert.equal(boss.mode, Mode.Alert);
+    assert.deepEqual(ofKind(first, 'bossRoar'), [{ k: 'bossRoar', c: boss.id, x: ARENA.x, z: ARENA.z }]);
+    staged.tick(ticksOf(BOSS_FIGHT.introSeconds) - 1);
+    assert.equal(ofKind(staged.events, 'bossTell').length, 0, 'nothing during the roar');
+    staged.tick(3);
     assert.equal(ofKind(staged.events, 'bossTell').length, 1, 'it starts a move after the pause');
   });
 
@@ -2054,7 +2082,7 @@ describe('the Great Bull boss', () => {
     assert.equal(untilTell(staged).m, BossMove.Charge);
     staged.tick(ticksOf(charge.windupSeconds) - 1);
     assert.equal(player.state.health, health, 'nothing lands during the windup');
-    assert.ok(Math.hypot(boss.x - OPEN.x, boss.z - OPEN.z) < 0.01, 'it stands still while winding up');
+    assert.ok(Math.hypot(boss.x - ARENA.x, boss.z - ARENA.z) < 0.01, 'it stands still while winding up');
     assert.equal(ofKind(staged.tick(), 'bossHit').length, 1, 'the run starts at the end of the windup');
     let hurt: Array<Extract<GameEvent, { k: 'bossDmg' }>> = [];
     for (let ticks = 0; ticks < TICK_RATE * 2 && hurt.length === 0; ticks += 1) hurt = ofKind(staged.tick(), 'bossDmg');
@@ -2064,8 +2092,8 @@ describe('the Great Bull boss', () => {
     assert.equal(player.state.health, health - charge.damage);
     staged.tick(TICK_RATE * 2);
     assert.equal(ofKind(staged.events, 'bossDmg').length, 1, 'once per charge');
-    assert.ok(boss.z - OPEN.z > 10, 'it ran down the lane');
-    assert.ok(boss.z - OPEN.z <= charge.length + 0.01, 'and no farther than its length');
+    assert.ok(boss.z - ARENA.z > 10, 'it ran down the lane');
+    assert.ok(boss.z - ARENA.z <= charge.length + 0.01, 'and no farther than its length');
   });
 
   it('charge: a sidestep after the facing locks makes it miss, and a miss leaves it dazed', () => {
@@ -2208,8 +2236,9 @@ describe('the Great Bull boss', () => {
     assert.equal(ofKind(staged.events, 'bossDmg').length, 0);
   });
 
-  it('stomp: only below half health, then a ring that a jump or a roll lets pass and anyone else takes', () => {
+  it('stomp: from the start of the fight, a ring that a jump or a roll lets pass and anyone else takes', () => {
     const { stomp } = BOSS_MOVES;
+    assert.equal(stomp.belowHealthShare, 1, 'no longer kept for half health');
     const { staged, boss } = bossFight();
     const standing = staged.join('duelist', 0);
     const jumper = staged.join('duelist', 0);
@@ -2218,14 +2247,6 @@ describe('the Great Bull boss', () => {
     staged.moveTo(jumper, 8, 0);
     staged.moveTo(roller, -8, 0);
     onlyMove(boss, BossMove.Stomp);
-    engage(boss, standing);
-    boss.health = boss.kind.health * 0.6;
-    staged.tick(TICK_RATE * 2);
-    assert.equal(ofKind(staged.events, 'bossTell').length, 0, 'not above half health');
-
-    boss.health = boss.kind.health * stomp.belowHealthShare;
-    staged.place(boss, 0, 0);
-    staged.moveTo(standing, 0, 5);
     engage(boss, standing);
     assert.equal(untilTell(staged).m, BossMove.Stomp);
     staged.tick(ticksOf(stomp.windupSeconds) - 1);
@@ -2246,7 +2267,8 @@ describe('the Great Bull boss', () => {
     const hurt = ofKind(staged.events, 'bossDmg');
     assert.deepEqual(hurt.map((item) => item.v), [standing.id], 'only the one standing still is hit, once');
     assert.equal(hurt[0].m, BossMove.Stomp);
-    assert.equal(hurt[0].dmg, stomp.damage);
+    // Three fighters make it hit a little harder.
+    assert.equal(hurt[0].dmg, Math.round(stomp.damage * 1.04));
   });
 
   it('never uses one move three times running', () => {
@@ -2266,36 +2288,39 @@ describe('the Great Bull boss', () => {
     assert.equal(moves.length, 2, 'with only that move left, it waits rather than use it a third time');
   });
 
-  it('gives up after 6 seconds with nobody in its arena: goes home, heals to full and forgets who hit it', () => {
+  it('resets 2 seconds after its fight empties: heals to full, forgets who hit it and walks home', () => {
     const { staged, boss } = bossFight();
     const player = staged.join('duelist', 0);
     const far = staged.join('duelist', 0);
     staged.moveTo(player, 0, 15);
-    staged.moveTo(far, 0, -55);
+    staged.moveTo(far, 0, 60);
     onlyMove(boss, -1);
     engage(boss, player);
     boss.health = 400;
     boss.hitters.set(player, staged.world.time);
     staged.tick();
-    assert.ok(snapshotText(staged, player).includes(`"b":[${boss.id},${BOSS_ENTRY.index},400,${boss.kind.health},0,0]`), 'the health bar nearby');
-    assert.ok(!snapshotText(staged, far).includes('"b":'), 'and not far away');
+    assert.ok(
+      snapshotText(staged, player).includes(`"b":[${boss.id},${BOSS_ENTRY.index},400,${bossMaxHealth(1)},0,0,1,1]`),
+      'the health bar for the fighter',
+    );
+    assert.ok(!snapshotText(staged, far).includes('"b":'), 'and not for anyone outside');
 
+    // Out of the arena (only possible by dying or leaving while the mist is up; this skips that).
     staged.moveTo(player, 0, 45);
-    staged.tick(ticksOf(6) - 2);
-    assert.equal(boss.health, 400, 'it waits a while first');
+    staged.tick(ticksOf(BOSS_FIGHT.emptySeconds) - 2);
+    assert.equal(boss.health, 400, 'it waits a moment first');
     assert.ok(boss.boss!.engaged);
-    // Off its spot, so the walk home can be seen (at home it goes straight to Idle).
-    staged.place(boss, 0, 8);
-    staged.tick(4);
+    // Off its spot, so the walk home can be seen (from far off it is put home at once).
+    staged.place(boss, 0, 6);
+    staged.tick(3);
     assert.equal(boss.mode, Mode.Return);
-    assert.equal(boss.health, boss.kind.health, 'healed to full');
+    assert.equal(boss.health, bossMaxHealth(1), 'healed to full');
     assert.equal(boss.hitters.size, 0, 'loot credit is forgotten');
     assert.ok(!boss.boss!.engaged);
-    staged.moveTo(player, 0, 35);
-    assert.ok(!snapshotText(staged, player).includes('"b":'), 'no bar once it has given up');
+    assert.ok(!snapshotText(staged, player).includes('"b":'), 'no bar once the fight is over');
     staged.tick(TICK_RATE * 15);
     assert.equal(boss.mode, Mode.Idle);
-    assert.ok(Math.hypot(boss.x - OPEN.x, boss.z - OPEN.z) <= 1.5, 'back home');
+    assert.ok(Math.hypot(boss.x - ARENA.x, boss.z - ARENA.z) <= 1.5, 'back home');
   });
 
   it('gives everyone who hit it in the last minute their own roll, a boss kill and the achievement', () => {
@@ -2304,10 +2329,14 @@ describe('the Great Bull boss', () => {
     const helper = staged.join('duelist', 0);
     const late = staged.join('duelist', 0);
     staged.moveTo(helper, 30, 0);
-    staged.moveTo(late, -30, 0);
+    // Outside the arena, so only an old hit could have earned them anything.
+    staged.moveTo(late, 0, 60);
     staged.place(boss, 0, 3.5);
     // Standing still the whole time, so the swing is all that happens.
     onlyMove(boss, -1);
+    boss.boss!.engaged = true;
+    // Counted as fighters (and its health scaled for two) before its health is set.
+    staged.world.arena.step();
     boss.mode = Mode.Recover;
     boss.timer = 100;
     boss.health = 1;
@@ -2332,14 +2361,16 @@ describe('the Great Bull boss', () => {
     assert.ok(!snapshotText(staged, killer).includes('"b":'), 'no bar for a dead boss');
   });
 
-  it('comes back after its respawn time, full and asleep in the middle of its arena', () => {
+  it('comes back a minute after it falls, whole and awake in the middle of its arena', () => {
     const { staged, boss } = bossFight();
-    staged.join('duelist', 0);
+    const player = staged.join('duelist', 0);
+    staged.moveTo(player, 0, 60);
     staged.world.field.onDeath(boss);
     staged.tick(ticksOf(BOSS_ENTRY.kind.respawnSeconds) + 2);
     assert.ok(boss.alive);
-    assert.equal(boss.health, boss.kind.health);
-    assert.ok(Math.hypot(boss.x - OPEN.x, boss.z - OPEN.z) < 1.5);
+    assert.equal(boss.health, bossMaxHealth(1));
+    assert.equal(ofKind(staged.events, 'bossSpawn').length, 1);
+    assert.ok(Math.hypot(boss.x - ARENA.x, boss.z - ARENA.z) < 1.5);
   });
 
   it('runs on its own clock: nothing a client sends can start, pick, speed up or skip a move', () => {
@@ -2414,6 +2445,7 @@ function startCritical(classId: ClassId, variant: number): { staged: Staged; bos
   const { staged, boss } = quietBoss();
   const player = staged.join(classId, variant);
   staged.moveTo(player, 0, 4);
+  staged.world.arena.step();
   staged.world.field.breakStance(boss);
   staged.world.queueInput(player, input({ attack: true, yaw: 0 }));
   const events = staged.tick();
@@ -2473,7 +2505,8 @@ describe('boss stance and criticals', () => {
     assert.equal(b.stance, player.stagger, 'one hit adds its stagger power');
     rest();
 
-    b.stance = BOSS_STANCE.max - 1;
+    assert.equal(b.stanceMax, bossStanceMax(1));
+    b.stance = b.stanceMax - 1;
     b.stanceHitAt = staged.world.time;
     boss.poise = boss.kind.poise;
     boss.lastPoiseHit = staged.world.time;
@@ -2488,7 +2521,7 @@ describe('boss stance and criticals', () => {
     assert.ok(Math.abs(boss.timer - (BOSS_STANCE.stunSeconds - 1 / TICK_RATE)) < 1e-6);
     assert.ok(
       snapshotText(staged, player).includes(
-        `"b":[${boss.id},${BOSS_ENTRY.index},${Math.ceil(boss.health)},${boss.kind.health},${packStance(b.stance)},${packStunLeft(boss.timer)}]`,
+        `"b":[${boss.id},${BOSS_ENTRY.index},${Math.ceil(boss.health)},${boss.maxHealth},${packStance(b.stance, b.stanceMax)},${packStunLeft(boss.timer)},1,1]`,
       ),
       'the bar carries stance and stun time',
     );
@@ -2565,7 +2598,7 @@ describe('boss stance and criticals', () => {
       engage(boss, player);
       untilTell(staged);
       staged.tick(ticksOf(leap.windupSeconds - leap.airSeconds / 2));
-      assert.ok(boss.z - OPEN.z > 1, 'in the air');
+      assert.ok(boss.z - ARENA.z > 1, 'in the air');
       const hits = ofKind(staged.events, 'bossHit').length;
       staged.world.field.breakStance(boss);
       const x = boss.x;
@@ -2660,6 +2693,8 @@ describe('boss stance and criticals', () => {
       return;
     }
     const { staged, boss } = quietBoss();
+    // The only small round colliders are out in the woods, not in the arena: count this player as a fighter.
+    staged.world.arena.isFighter = () => true;
     const player = staged.join('duelist', 0);
     staged.world.field.breakStance(boss);
     player.state.x = wall.x - wall.dx * (wall.r + 1);
@@ -2678,6 +2713,7 @@ describe('boss stance and criticals', () => {
     const b = boss.boss!;
     const player = staged.join('juggernaut', 2);
     staged.moveTo(player, 0, 4);
+    staged.world.arena.step();
     staged.world.field.breakStance(boss);
     boss.timer = 0.5;
     const world = staged.world as unknown as Hurts;
@@ -2769,6 +2805,8 @@ describe('boss stance and criticals', () => {
       return;
     }
     const { staged, boss } = quietBoss();
+    // The only small round colliders are out in the woods, not in the arena: count this player as a fighter.
+    staged.world.arena.isFighter = () => true;
     const player = staged.join('duelist', 0);
     staged.world.field.breakStance(boss);
     const px = wall.x - wall.dx * (wall.r * 0.5 + travel);
@@ -2810,6 +2848,8 @@ describe('boss stance and criticals', () => {
       return;
     }
     const { staged, boss } = quietBoss();
+    // The only small round colliders are out in the woods, not in the arena: count this player as a fighter.
+    staged.world.arena.isFighter = () => true;
     const player = staged.join('duelist', 0);
     staged.world.field.breakStance(boss);
     const px = wall.x - wall.dx * (travel / 2);
@@ -2838,7 +2878,8 @@ describe('boss stance and criticals', () => {
     assert.equal(ofKind(hits, 'critHit').length, 1, 'the first blow landed');
     assert.ok(b.stunned);
     staged.world.removePlayer(player);
-    const health = boss.health;
+    // One fighter fewer shrinks its health with its max, keeping the share: compare shares.
+    const share = boss.health / boss.maxHealth;
     const events: GameEvent[] = [];
     for (let index = 0; index < 10; index += 1) {
       staged.world.queueInput(second, input({ attack: true, yaw: Math.PI }));
@@ -2849,7 +2890,7 @@ describe('boss stance and criticals', () => {
     assert.equal(ofKind(events, 'crit').length, 0, 'no second critical');
     assert.equal(second.state.criticalTime, 0);
     assert.ok(!b.stunned, 'it gets up as if the critical had ended');
-    assert.ok(boss.health >= health - second.damage * 10, 'only ordinary hits at most');
+    assert.ok(boss.health >= share * boss.maxHealth - second.damage * 10 - 1e-6, 'only ordinary hits at most');
   });
 
   it('ends a critical if its player dies during it', () => {

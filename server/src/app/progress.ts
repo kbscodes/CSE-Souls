@@ -87,9 +87,12 @@ const DISCOVER_SQL = `
   INSERT INTO discovered_graces (user_id, slot, grace_id) VALUES ($1, $2, $3)
   ON CONFLICT DO NOTHING`;
 
+// Where each save comes back after falling. Sitting at graces happens a lot, so only the latest grace per save is
+// kept in memory and the batch writes them all in this one statement (SPEC2.md section 11b).
 const RESPAWN_SQL = `
-  UPDATE character_saves SET respawn_grace = $3, updated_at = NOW()
-  WHERE user_id = $1 AND slot = $2`;
+  UPDATE character_saves c SET respawn_grace = d.grace, updated_at = NOW()
+  FROM unnest($1::uuid[], $2::int[], $3::int[]) AS d(user_id, slot, grace)
+  WHERE c.user_id = d.user_id AND c.slot = d.slot`;
 
 /** Column names can't be parameters, so the stat only ever picks one of these fixed strings. */
 const UPGRADE_SQL: Record<StatKey, string> = Object.fromEntries(
@@ -113,9 +116,22 @@ interface PendingSave {
   delta: ProgressDelta;
 }
 
+interface PendingRespawn {
+  userId: string;
+  slot: number;
+  grace: number;
+}
+
 export class ProgressStore {
   /** Keyed by account and save, so a save can never be paid what another one earned. */
   private pending = new Map<string, PendingSave>();
+  /** The latest grace each save sat at, not written yet. Keyed like pending. */
+  private respawns = new Map<string, PendingRespawn>();
+  /**
+   * Bumped when a save is deleted (forgetSlot), so a write already under way for it that then fails doesn't put
+   * that save's dust back in memory, where a new character made in the same slot would inherit it.
+   */
+  private forgotten = new Map<string, number>();
   private inFlight = new Set<Promise<unknown>>();
   private batchRunning = false;
 
@@ -169,6 +185,11 @@ export class ProgressStore {
     return this.pending.get(`${userId}:${slot}`)?.delta;
   }
 
+  /** A respawn grace recorded but not written yet (say the last write failed), which beats what the database says. */
+  unsavedRespawn(userId: string, slot: number): number | undefined {
+    return this.respawns.get(`${userId}:${slot}`)?.grace;
+  }
+
   /** Kills and deaths belong to the account, so they count from every save still waiting to be written. */
   unsavedAccount(userId: string): ProgressDelta {
     const total: ProgressDelta = { dust: 0, enemies: 0, animals: 0, deaths: 0, bossKills: 0, bossDamage: 0 };
@@ -192,6 +213,7 @@ export class ProgressStore {
 
   private write(keys: string[]): Promise<void> {
     const batch = keys.map((key) => this.pending.get(key)!);
+    const epochs = keys.map((key) => this.forgotten.get(key) ?? 0);
     for (const key of keys) this.pending.delete(key);
     const write = this.query(FLUSH_SQL, [
       batch.map((entry) => entry.userId),
@@ -205,9 +227,33 @@ export class ProgressStore {
     ]).then(
       () => undefined,
       (err: unknown) => {
-        // Put it back, on top of anything earned since, for the next batch to retry.
-        for (const entry of batch) this.add(entry.userId, entry.slot, entry.delta);
+        // Put it back, on top of anything earned since, for the next batch to retry. A save deleted meanwhile keeps
+        // only the account's counts: its dust has nowhere to go.
+        batch.forEach((entry, index) => {
+          const deleted = (this.forgotten.get(keys[index]) ?? 0) !== epochs[index];
+          this.add(entry.userId, entry.slot, deleted ? { ...entry.delta, dust: 0 } : entry.delta);
+        });
         log('error', 'progress_flush_failed', { message: err instanceof Error ? err.message : String(err) });
+      },
+    );
+    return this.track(write);
+  }
+
+  private writeRespawns(keys: string[]): Promise<void> {
+    const batch = keys.map((key) => this.respawns.get(key)!);
+    for (const key of keys) this.respawns.delete(key);
+    const write = this.query(RESPAWN_SQL, [
+      batch.map((entry) => entry.userId),
+      batch.map((entry) => entry.slot),
+      batch.map((entry) => entry.grace),
+    ]).then(
+      () => undefined,
+      (err: unknown) => {
+        // Retried with the next batch, unless the player has sat somewhere newer since (that value wins).
+        keys.forEach((key, index) => {
+          if (!this.respawns.has(key)) this.respawns.set(key, batch[index]);
+        });
+        log('error', 'respawn_flush_failed', { message: err instanceof Error ? err.message : String(err) });
       },
     );
     return this.track(write);
@@ -215,10 +261,13 @@ export class ProgressStore {
 
   /** Saves everyone's changes. Skipped while the last batch is still going, so slow writes can't pile up. */
   async flush(): Promise<void> {
-    if (this.batchRunning || this.pending.size === 0) return;
+    if (this.batchRunning || (this.pending.size === 0 && this.respawns.size === 0)) return;
     this.batchRunning = true;
     try {
-      await this.write([...this.pending.keys()]);
+      const writes: Promise<void>[] = [];
+      if (this.pending.size > 0) writes.push(this.write([...this.pending.keys()]));
+      if (this.respawns.size > 0) writes.push(this.writeRespawns([...this.respawns.keys()]));
+      await Promise.all(writes);
     } finally {
       this.batchRunning = false;
     }
@@ -227,7 +276,29 @@ export class ProgressStore {
   /** Saves one account right away, for when they leave. */
   async flushUser(userId: string): Promise<void> {
     const keys = [...this.pending.entries()].filter(([, entry]) => entry.userId === userId).map(([key]) => key);
-    if (keys.length > 0) await this.write(keys);
+    const respawnKeys = [...this.respawns.entries()]
+      .filter(([, entry]) => entry.userId === userId)
+      .map(([key]) => key);
+    const writes: Promise<void>[] = [];
+    if (keys.length > 0) writes.push(this.write(keys));
+    if (respawnKeys.length > 0) writes.push(this.writeRespawns(respawnKeys));
+    await Promise.all(writes);
+  }
+
+  /**
+   * A save was deleted. Drops its pending dust and respawn grace so nothing is written to it or handed to a new
+   * character made in the same slot. Pending kill and death counts belong to the account, not the save, so they
+   * are kept and still reach player_stats.
+   */
+  forgetSlot(userId: string, slot: number): void {
+    const key = `${userId}:${slot}`;
+    this.forgotten.set(key, (this.forgotten.get(key) ?? 0) + 1);
+    this.respawns.delete(key);
+    const entry = this.pending.get(key);
+    if (!entry) return;
+    entry.delta.dust = 0;
+    const { enemies, animals, deaths, bossKills, bossDamage } = entry.delta;
+    if (enemies === 0 && animals === 0 && deaths === 0 && bossKills === 0 && bossDamage === 0) this.pending.delete(key);
   }
 
   /** Waits for writes already under way, so a player who reconnects reads their latest totals. */
@@ -250,8 +321,10 @@ export class ProgressStore {
     return this.track(this.query(DISCOVER_SQL, [userId, slot, graceId]).then(() => undefined));
   }
 
+  /** Records where this save comes back after falling. Written with the next batch (or flushUser), never at once. */
   saveRespawn(userId: string, slot: number, graceId: number): Promise<void> {
-    return this.track(this.query(RESPAWN_SQL, [userId, slot, graceId]).then(() => undefined));
+    this.respawns.set(`${userId}:${slot}`, { userId, slot, grace: graceId });
+    return Promise.resolve();
   }
 
   /**

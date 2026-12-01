@@ -83,11 +83,13 @@ world/castle.glb, world/props.glb
   By Attribution 4.0. https://creativecommons.org/licenses/by/4.0/
   Changes: compressed for the web, with a short fade added at each end.
 
-../audio/music/boss/*.mp3
-  Made from "Final Battle of the Dark Wizards" by Kevin MacLeod (incompetech.com). Licensed under Creative
-  Commons: By Attribution 4.0. https://creativecommons.org/licenses/by/4.0/
-  Changes: edited and layered. Cut into a 24-bar loop split into three filtered layers, with added drums,
-  drone and choir pad, plus short intro, stun, outro and victory pieces. Built by tools/build-boss-music.py.
+../audio/music/boss/*.m4a
+  Made from "Five Armies" by Kevin MacLeod (incompetech.com). Licensed under Creative Commons:
+  By Attribution 4.0. https://creativecommons.org/licenses/by/4.0/
+  Changes: edited and layered. The track's climax is cut into a 12-bar loop split into low and main layers,
+  with added war drums, snare, sub booms and a choir pad in two more layers; the intro and outro use the two
+  bars before the climax and the final hit. The stun stinger and victory pieces are synthesized.
+  Built by tools/build-boss-music-five-armies.py.
 
 ../icons/input/*.svg
   Input Prompts 1.5A, by Kenney (CC0 1.0): https://kenney.nl/assets/input-prompts

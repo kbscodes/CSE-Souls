@@ -3,6 +3,7 @@ import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router-do
 import { useSession } from '../session';
 import { sound } from '../sound';
 import { Avatar } from './Avatar';
+import { GpuNotice } from './GpuNotice';
 import { Sigil } from './Ornaments';
 import { Toasts } from './toast';
 import { PadHints, type PadHint } from '../ui/PadHints';
@@ -128,11 +129,25 @@ export function Layout() {
         </div>
         <div className="topbar__right">
           <SoundToggle />
+          <NavLink className="topbar__settings" to="/settings" title="Graphics, sound and controls">
+            <svg className="topbar__settings-icon" viewBox="0 0 24 24" aria-hidden="true">
+              <path
+                d="M10.3 3h3.4l.5 2.4 1.6.9 2.3-.8 1.7 2.9-1.8 1.6v1.9l1.8 1.6-1.7 2.9-2.3-.8-1.6.9-.5 2.4h-3.4l-.5-2.4-1.6-.9-2.3.8-1.7-2.9 1.8-1.6v-1.9L4.2 8.4l1.7-2.9 2.3.8 1.6-.9Z"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.5"
+                strokeLinejoin="round"
+              />
+              <circle cx="12" cy="12" r="2.6" fill="none" stroke="currentColor" strokeWidth="1.5" />
+            </svg>
+            <span>Settings</span>
+          </NavLink>
           <AccountArea />
         </div>
       </nav>
 
       <main id="main">
+        <GpuNotice className="gpu-notice--site" />
         <Outlet />
       </main>
 

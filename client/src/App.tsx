@@ -9,6 +9,7 @@ import { HomePage } from './pages/HomePage';
 import { LeaderboardPage } from './pages/LeaderboardPage';
 import { NotFoundPage } from './pages/NotFoundPage';
 import { PlayerPage } from './pages/PlayerPage';
+import { SettingsPage } from './pages/SettingsPage';
 import { useSession } from './session';
 
 // Three.js is large, so it only downloads when someone actually opens the game.
@@ -41,6 +42,7 @@ export function App() {
           <Route path="achievements" element={<AchievementsPage />} />
           <Route path="players/:username" element={<PlayerPage />} />
           <Route path="credits" element={<CreditsPage />} />
+          <Route path="settings" element={<SettingsPage />} />
           <Route path="character" element={<RequireLogin><CharacterPage /></RequireLogin>} />
           <Route path="*" element={<NotFoundPage />} />
         </Route>

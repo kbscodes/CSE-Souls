@@ -58,8 +58,8 @@ const FLOOD_MS = 2000;
 const SPEED_MARGIN_INPUTS = 15;
 
 const PUBLIC_INFO_FIELDS = ['appearance', 'avatarUrl', 'classId', 'id', 'level', 'stats', 'username'];
-// The last entry is criticalTime.
-const SNAPSHOT_LENGTH = 23;
+// criticalTime, then the arena's five: arena, fogTime, pullTime, pullX, pullZ.
+const SNAPSHOT_LENGTH = 28;
 
 type Welcome = Extract<ServerMessage, { t: 'welcome' }>;
 type Snapshot = Extract<ServerMessage, { t: 's' }>;
@@ -128,8 +128,9 @@ interface Profile {
   stats: Record<string, number>;
 }
 
+/** Throwaway accounts start with 'demo' (usernames can't hold '_'), so they are easy to clean up. */
 function freshName(): string {
-  return `t${randomBytes(6).toString('hex')}`;
+  return `demo${randomBytes(6).toString('hex')}`;
 }
 
 async function registered(username = freshName()): Promise<Account> {
@@ -384,14 +385,15 @@ function assertNumericEntry(entry: PlayerSnapshot, context: string): void {
 
 /** Top running speed in units per second, which is moveSpeed times the run multiplier. */
 function legalRunSpeed(derived: Derived): number {
-  // Measured in the open, since the shared rules also apply the map's colliders.
+  // Measured in the open, on the road north (x = 0, open from z 70 to z -60), since the shared rules also apply
+  // the map's colliders.
   const state = createState(0, 0, derived);
   let best = 0;
-  for (const x of [0, 40, -40, 80, -80, 120, -120, 160, -160]) {
-    state.x = x;
-    state.z = MAP.spawn.z;
-    stepPlayer(state, { seq: 1, mx: 1, mz: 0, yaw: 0, run: true, dodge: false, attack: false, potion: false, jump: false }, derived);
-    best = Math.max(best, Math.abs(state.x - x) / TICK_DT);
+  for (const z of [60, 30, 0, -30, -50]) {
+    state.x = 0;
+    state.z = z;
+    stepPlayer(state, { seq: 1, mx: 0, mz: -1, yaw: Math.PI, run: true, dodge: false, attack: false, potion: false, jump: false }, derived);
+    best = Math.max(best, Math.abs(state.z - z) / TICK_DT);
     state.stamina = derived.maxStamina;
   }
   return best;

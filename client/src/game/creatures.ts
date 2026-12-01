@@ -5,7 +5,9 @@ import { BOSS_MOVES, bossMoveName, type BossMoveName } from '../../../shared/bos
 import { CORPSE_SECONDS, CREATURES, CreatureState, type CreatureKind } from '../../../shared/creatures';
 import type { CreatureSnapshot } from '../../../shared/protocol';
 import { sound, type GameSfxName, type LoopHandle } from '../sound';
+import { METEOR_HEIGHT, METEOR_SECONDS } from './fx/bossAwaken';
 import type { GameFx } from './fx/effects';
+import { HartloffLook, patchHide, type HartloffStream } from './hartloffLook';
 import type { LockSource, LockTarget } from './lockOn';
 import { applyVertexSnap, makeTextureCrunchy } from './psxRenderer';
 
@@ -60,7 +62,53 @@ const BOSS_DYING_SECONDS = 4;
 /** After a leap, the drawn bull waits where it landed until the snapshots catch up, or this long. */
 const BOSS_LAND_HOLD_SECONDS = 0.6;
 /** Seconds each move's pose lasts after its hit, before the bull goes back to what the snapshots say. */
-const BOSS_SETTLE: Record<BossMoveName, number> = { swipe: 0.7, charge: 0.4, leap: 0.8, fireballs: 0.8, stomp: 0.9 };
+const BOSS_SETTLE: Record<BossMoveName, number> = {
+  swipe: 0.7,
+  charge: 0.4,
+  leap: 0.8,
+  fireballs: 0.8,
+  stomp: 0.9,
+  // Braced through the whole pull, then thrown back by the collapse.
+  gravityWell: BOSS_MOVES.gravityWell.pullSeconds + 0.9,
+  // Holds its bellow at the sky as the first glyphs fall.
+  binaryRain: 1.0,
+  // Sunk in its crater after the crash, heaving, then a roar at the sky as it comes out of it awakened.
+  ascend: 2.4,
+  // Stuck in its crater, the best opening of phase 2.
+  meteorDive: 1.8,
+  forkBomb: 0.9,
+};
+/* Hartlof The Bull's spell poses. Neck angles are radians spread down the neck: positive drops the nose, negative lifts it. */
+const NECK_SHARE = [0.3, 0.3, 0.2, 0.2] as const;
+/** Gravity Well: rears this far, slams down at the hit, then strains head-low through the pull. */
+const WELL_REAR_RADIANS = THREE.MathUtils.degToRad(28);
+const WELL_SLAM_SECONDS = 0.22;
+/**
+ * The awakening (Root Access): up on its hind legs, head thrown back, front hooves pawing, for the gather; a crouch
+ * just before the launch; straight up out of sight; and down out of the sky onto the landing in the last moment.
+ */
+const ASCEND_REAR_RADIANS = THREE.MathUtils.degToRad(44);
+const ASCEND_RISE_SECONDS = 0.75;
+const ASCEND_CROUCH_SECONDS = 0.35;
+const ASCEND_LAUNCH_SECONDS = 0.45;
+/** Out of sight this far into the launch. */
+const ASCEND_HIDE_SHARE = 0.8;
+/** Seen falling for the last this-many seconds before the crash, on the same curve as the falling streak. */
+const ASCEND_FALL_SECONDS = 0.35;
+/** A launch that never reached us is assumed this long after the gather should have ended. */
+const ASCEND_LATE_LAUNCH = 0.15;
+/** Pawing: the front legs lift and fold, in radians at full paw (upper forward, lower folded back). */
+const PAW_UPPER = -0.55;
+const PAW_LOWER = 1.25;
+/** Stack Overflow: it leaps this high, this fast, and falls back in the last moment before the hit. */
+const DIVE_HEIGHT = 60;
+const DIVE_LAUNCH_SECONDS = 0.5;
+const DIVE_FALL_SECONDS = 0.25;
+/** Out of sight once it's this far into the launch. */
+const DIVE_HIDE_SHARE = 0.85;
+/** The opening roar, and the materialize when it returns. */
+const ROAR_SECONDS = 1.6;
+const SPAWN_SECONDS = 2.5;
 /*
  * Stunned, it collapses onto its front knees: the clips have nothing like it, so it is posed on the bones. The
  * body tips forward about its back hooves, the front legs fold at the shoulder and knee, and the neck hangs.
@@ -104,6 +152,8 @@ interface BodySpec {
   hurtSound?: GameSfxName;
   deathSound: GameSfxName;
   callSound?: GameSfxName;
+  /** A procedural layer drawn over the model (hartloffLook.ts), for bosses only. */
+  look?: 'hartloff';
 }
 
 // Scales and clip names were measured from the model files, with tools/build-animals.mjs.
@@ -117,6 +167,12 @@ const BODIES: Record<string, BodySpec> = {
   fox: { scale: 0.1745, chest: 0.3, barHeight: 0.72, attack: 'Attack', deathSound: 'deer-death' },
   bull: {
     scale: 0.331, chest: 1.05, barHeight: 1.9, attack: 'Attack_Headbutt', lift: 1.5,
+    windupSound: 'wolf-growl', strikeSound: 'swing-heavy', hurtSound: 'hit-heavy', deathSound: 'kill-thud',
+  },
+  // Hartlof The Bull, built from the bull in Blender by tools/build-hartloff.py: the same bones and clips, the same size of
+  // body (about 3.3 x 6 x 11 m at the boss's scale of 4), with horns spreading 6.4 m and reaching 7.9 m up.
+  hartloff: {
+    scale: 0.331, chest: 1.05, barHeight: 2.1, attack: 'Attack_Headbutt', lift: 1.35, look: 'hartloff',
     windupSound: 'wolf-growl', strikeSound: 'swing-heavy', hurtSound: 'hit-heavy', deathSound: 'kill-thud',
   },
 };
@@ -137,6 +193,12 @@ function loadBody(id: string) {
         for (const material of list) {
           const map = (material as THREE.MeshStandardMaterial).map;
           if (map) makeTextureCrunchy(map);
+          // Hartloff's glow mask: data, not colour, read channel by channel by hartloffLook.ts.
+          const glow = (material as THREE.MeshStandardMaterial).emissiveMap;
+          if (glow) {
+            glow.colorSpace = THREE.NoColorSpace;
+            makeTextureCrunchy(glow);
+          }
         }
       });
       return { scene: gltf.scene, clips: new Map(gltf.animations.map((clip) => [clip.name, clip])) };
@@ -204,6 +266,24 @@ interface BossPose {
   rumble: LoopHandle | null;
   head: THREE.Object3D | null;
   eyes: THREE.Sprite[];
+  /** Drawn neck bend (positive drops the nose), and drawn sink or rise of the whole body in meters. */
+  neck: number;
+  lift: number;
+  /** Seconds into the opening roar, or negative. */
+  roarAge: number;
+  /** Seconds since a Gravity Well collapsed, or negative. */
+  pulseAge: number;
+  /** 1, or 2 after Root Access. */
+  phase: number;
+  /** Up in the sky out of sight during Stack Overflow or the awakening. */
+  hidden: boolean;
+  /** The awakening: its age when it launched ('bossLaunch'), or negative before. */
+  launchAt: number;
+  /** Drawn pawing (or tucking) of each front leg, 0 to 1. */
+  pawL: number;
+  pawR: number;
+  /** The awakened form's crackling aura, following it, while it is awakened. */
+  aura: LoopHandle | null;
 }
 
 interface Frame {
@@ -263,6 +343,8 @@ interface Body {
   /** Clip speed on top of each clip's own. */
   animRate: number;
   boss: BossPose | null;
+  /** Hartlof The Bull's glow, crown and eyes, once the model has loaded. */
+  look: HartloffLook | null;
 }
 
 const projected = new THREE.Vector3();
@@ -274,6 +356,11 @@ function stopRumble(pose: BossPose): void {
   pose.rumble = null;
 }
 
+function stopAura(pose: BossPose): void {
+  pose.aura?.stop(0.8);
+  pose.aura = null;
+}
+
 /** The animal's own numbers, grown by the kind's scale. A boss also gets its darker hide and loses the small sounds. */
 function specFor(kind: CreatureKind): BodySpec {
   const base = BODIES[kind.model ?? kind.id] ?? FALLBACK_BODY;
@@ -282,7 +369,7 @@ function specFor(kind: CreatureKind): BodySpec {
   const spec: BodySpec = { ...base, scale: base.scale * scale, chest: base.chest * scale, barHeight: base.barHeight * scale };
   if (kind.behavior === 'boss') {
     // Its windup and strike have sounds of their own, played from the boss events.
-    spec.lift = BOSS_LIFT;
+    spec.lift = base.look ? (base.lift ?? BOSS_LIFT) : BOSS_LIFT;
     spec.windupSound = undefined;
     spec.strikeSound = undefined;
     spec.rest = undefined;
@@ -298,6 +385,8 @@ function newPose(): BossPose {
     stunned: false, stunAge: 0, riseAge: -1, riseRate: 1, riseFromBody: 0, riseFromHead: 0, landed: false, jolt: 0,
     kneel: 0, legL: 0, legR: 0, headDown: 0, kneelRoll: 0, kneelTwist: 0, kneelLift: 0, bones: [],
     rumble: null, head: null, eyes: [],
+    neck: 0, lift: 0, roarAge: -1, pulseAge: -1, phase: 1, hidden: false,
+    launchAt: -1, pawL: 0, pawR: 0, aura: null,
   };
 }
 
@@ -315,6 +404,7 @@ function startRise(pose: BossPose, rate: number): void {
 }
 
 const sideAxis = new THREE.Vector3();
+const bendAngles = [0, 0, 0, 0, 0, 0, 0, 0];
 const parentTurn = new THREE.Quaternion();
 const modelTurn = new THREE.Quaternion();
 const bend = new THREE.Quaternion();
@@ -329,6 +419,36 @@ function isAlive(body: Body): boolean {
   return !body.dead && body.frames[body.frames.length - 1]?.state !== CreatureState.Dead;
 }
 
+/** When the awakening left the ground, in its own age: from 'bossLaunch', or assumed if that never came. */
+function ascendLaunchAt(pose: BossPose): number {
+  if (pose.launchAt >= 0) return pose.launchAt;
+  const late = BOSS_MOVES.ascend.gatherSeconds + ASCEND_LATE_LAUNCH;
+  return pose.age >= late ? late : -1;
+}
+
+/**
+ * A boss in the air, where nothing can touch it: Stack Overflow from the end of its crouch to the impact, and the
+ * awakening from its launch to its crash.
+ */
+function isAirborne(body: Body): boolean {
+  const pose = body.boss;
+  if (!pose || body.dead || pose.sinceHit >= 0) return false;
+  if (pose.move === 'meteorDive') return pose.age >= BOSS_MOVES.meteorDive.crouchSeconds;
+  if (pose.move === 'ascend') return ascendLaunchAt(pose) >= 0;
+  return false;
+}
+
+/** The glyph stream a move's windup draws off Hartlof The Bull, if any. */
+function streamFor(move: BossMoveName): HartloffStream {
+  if (move === 'binaryRain') return 'rain';
+  if (move === 'forkBomb') return 'fork';
+  if (move === 'ascend') return 'ascend';
+  return null;
+}
+
+/** The moves big enough to make its glow flare. */
+const BIG_MOVES: ReadonlySet<BossMoveName> = new Set(['gravityWell', 'binaryRain', 'ascend', 'meteorDive', 'forkBomb', 'stomp']);
+
 export class CreatureField implements LockSource {
   private readonly bodies = new Map<number, Body>();
   private disposed = false;
@@ -336,6 +456,15 @@ export class CreatureField implements LockSource {
   private eyeMaterial: THREE.SpriteMaterial | null = null;
   /** A boss slammed into something hard enough to feel: where, and how hard from 0 to 1. */
   onBossImpact: ((x: number, z: number, power: number) => void) | null = null;
+  /**
+   * The boss's one light, made here at load and never added or removed afterwards (that would recompile every
+   * shader). Dark until a boss with a look uses it.
+   */
+  private readonly bossLight = new THREE.PointLight(0xffd890, 0, 26, 1.5);
+  /** A boss return heard of before its body or model was ready: when, and where. */
+  private readonly pendingSpawns = new Map<number, { x: number; z: number; at: number }>();
+  /** The body whose look drives bossLight. */
+  private lightOwner: number | null = null;
 
   constructor(
     private readonly scene: THREE.Scene,
@@ -343,7 +472,9 @@ export class CreatureField implements LockSource {
     private readonly camera: THREE.Camera,
     private readonly canvas: HTMLCanvasElement,
     private readonly layer: HTMLElement,
-  ) {}
+  ) {
+    scene.add(this.bossLight);
+  }
 
   /** A new snapshot. Bodies that stop being mentioned are cleaned up in update. */
   applySnapshot(list: CreatureSnapshot[]): void {
@@ -375,7 +506,8 @@ export class CreatureField implements LockSource {
   livingTargets(): LockTarget[] {
     const list: LockTarget[] = [];
     for (const body of this.bodies.values()) {
-      if (isAlive(body)) list.push({ id: body.id, x: body.x, y: body.spec.chest, z: body.z, reach: this.reachOf(body) });
+      // A boss up in the sky can't be locked onto, so a lock lets go of it.
+      if (isAlive(body) && !isAirborne(body)) list.push({ id: body.id, x: body.x, y: body.spec.chest, z: body.z, reach: this.reachOf(body) });
     }
     return list;
   }
@@ -449,6 +581,13 @@ export class CreatureField implements LockSource {
     body.flash = 1;
     this.playClip(body, 'Idle_HitReact1', { once: true, seconds: BOSS_STAGGER_SECONDS + BOSS_FALL_SECONDS });
     for (const eye of pose.eyes) eye.scale.setScalar(BOSS_EYE_SIZE * BOSS_DIM_EYES);
+    pose.hidden = false;
+    pose.roarAge = -1;
+    pose.pulseAge = -1;
+    body.look?.setStunned(true);
+    body.look?.setStream(null);
+    body.look?.setHidden(false);
+    body.look?.setGather(false);
   }
 
   /** The stun is over, or a critical ended it: it heaves itself back up, one leg at a time, with a bellow. */
@@ -459,6 +598,7 @@ export class CreatureField implements LockSource {
     startRise(pose, 1);
     pose.sinceTell = 0;
     for (const eye of pose.eyes) eye.scale.setScalar(BOSS_EYE_SIZE);
+    body.look?.setStunned(false);
     this.playClip(body, 'Idle');
     // As its head comes up.
     sound.playGame('boss-roar', { x: body.x, z: body.z, duck: 0.35, delay: BOSS_RISE_SECONDS * 0.6 });
@@ -472,7 +612,7 @@ export class CreatureField implements LockSource {
 
   copyLivingChest(id: number, out: THREE.Vector3): boolean {
     const body = this.bodies.get(id);
-    if (!body || !isAlive(body)) return false;
+    if (!body || !isAlive(body) || isAirborne(body)) return false;
     out.set(body.x, body.spec.chest, body.z);
     return true;
   }
@@ -548,6 +688,118 @@ export class CreatureField implements LockSource {
     }
   }
 
+  /**
+   * Stack Overflow's landing point moved ('bossAim'): while it's up in the sky it follows its target, and it falls
+   * onto the last point it was given.
+   */
+  bossAim(id: number, tx: number, tz: number): void {
+    const pose = this.bodies.get(id)?.boss;
+    if (!pose || pose.move !== 'meteorDive' || pose.sinceHit >= 0) return;
+    if (!Number.isFinite(tx) || !Number.isFinite(tz)) return;
+    pose.tx = tx;
+    pose.tz = tz;
+  }
+
+  /** A move's delayed blow ('bossPulse'): for Gravity Well, the collapse that throws it back out of its strain. */
+  bossPulse(id: number, move: number): void {
+    const body = this.bodies.get(id);
+    const pose = body?.boss;
+    if (!body || !pose || body.dead) return;
+    const name = bossMoveName(move);
+    if (name === 'gravityWell' && pose.move === 'gravityWell') pose.pulseAge = 0;
+    body.look?.excite(1);
+  }
+
+  /** The fight opened: it throws its head up and bellows, breath bursting from its nostrils. */
+  bossRoar(id: number): void {
+    const body = this.bodies.get(id);
+    const pose = body?.boss;
+    if (!body || !pose || body.dead || pose.stunned) return;
+    pose.roarAge = 0;
+    pose.sinceTell = 0;
+    if (!pose.move) this.playClip(body, 'Idle');
+    body.look?.excite(0.9);
+    // Timed to the head coming up.
+    sound.playGame('boss-roar', { x: body.x, z: body.z, duck: 0.35, delay: 0.25 });
+  }
+
+  /** It returned ('bossSpawn'): it builds itself back out of a column of falling glyphs over 2.5 seconds. */
+  bossSpawn(id: number, x: number, z: number): void {
+    const body = this.bodies.get(id);
+    if (body?.look && !body.dead) {
+      body.look.materialize(x, z, SPAWN_SECONDS);
+      if (body.boss) body.boss.sinceTell = 0;
+      return;
+    }
+    // Its body (or its model) isn't here yet, or still shows the old corpse: start it when it is.
+    this.pendingSpawns.set(id, { x, z, at: performance.now() });
+  }
+
+  /** Phase 1 or 2, from every 'b'. Cheap to call again with the same phase. */
+  setBossPhase(id: number, phase: number): void {
+    const body = this.bodies.get(id);
+    const pose = body?.boss;
+    if (!body || !pose || body.dead) return;
+    const next = phase >= 2 ? 2 : 1;
+    if (next === 2) this.awaken(body, pose);
+    else if (pose.phase === 2) this.unawaken(body, pose);
+  }
+
+  /**
+   * 'bossLaunch': the awakening leaps straight up from x, z. It stays hidden and untouchable (isBossAirborne) until
+   * its 'bossHit' lands it at tx, tz, seconds from now; the last moments of the fall are drawn.
+   */
+  bossLaunch(id: number, x: number, z: number, tx: number, tz: number, seconds: number): void {
+    const body = this.bodies.get(id);
+    const pose = body?.boss;
+    if (!body || !pose || body.dead) return;
+    if (![x, z, tx, tz, seconds].every(Number.isFinite)) return;
+    if (pose.move !== 'ascend' || pose.sinceHit >= 0) {
+      // Its gather was missed (joined late, or the tell was lost): straight into the launch.
+      if (pose.stunned) startRise(pose, BOSS_RISE_HURRY);
+      pose.move = 'ascend';
+      pose.age = BOSS_MOVES.ascend.gatherSeconds;
+      pose.sinceHit = -1;
+      pose.tookOff = false;
+      pose.landedFor = -1;
+      pose.chargeLeft = 0;
+      pose.roarAge = -1;
+      pose.pulseAge = -1;
+    }
+    pose.launchAt = pose.age;
+    pose.windup = pose.age + Math.max(0.3, seconds);
+    pose.startX = x;
+    pose.startZ = z;
+    pose.tx = tx;
+    pose.tz = tz;
+    pose.sinceTell = 0;
+    body.look?.setGather(false);
+    body.look?.setStream(null);
+    body.look?.excite(1);
+  }
+
+  /** The awakened form: its look, and the aura's crackle following it. */
+  private awaken(body: Body, pose: BossPose): void {
+    if (body.dead) return;
+    pose.phase = 2;
+    body.look?.setPhase(2);
+    if (!pose.aura) pose.aura = sound.startBossAura({ x: body.x, z: body.z });
+  }
+
+  /** Back to phase 1 (a fight reset): the awakened look and its sound end. */
+  private unawaken(body: Body, pose: BossPose): void {
+    pose.phase = 1;
+    stopAura(pose);
+    body.look?.setPhase(1);
+    body.look?.setTrail(0);
+  }
+
+  /** True while the boss is up in the sky during Stack Overflow: it can't be locked onto or hit. */
+  isBossAirborne(id: number): boolean {
+    const body = this.bodies.get(id);
+    return !!body && isAirborne(body);
+  }
+
   /** A boss move's windup began. Poses it; the warning on the ground is the effects' job. */
   bossTell(id: number, move: number, x: number, z: number, yaw: number, tx: number, tz: number, windup: number): void {
     const body = this.bodies.get(id);
@@ -573,11 +825,20 @@ export class CreatureField implements LockSource {
     pose.landedFor = -1;
     pose.chargeLeft = 0;
     pose.sinceTell = 0;
+    pose.pulseAge = -1;
+    pose.roarAge = -1;
+    pose.hidden = false;
+    pose.launchAt = -1;
     body.yaw = yaw;
     // Swipe holds the headbutt drawn back for the windup, like an ordinary bite.
     if (name === 'swipe') this.playClip(body, body.spec.attack, { once: true, seconds: pose.windup * 2.2 });
     else if (name === 'charge') this.playClip(body, 'Walk', { seconds: 1.6 });
     else this.playClip(body, 'Idle');
+    if (body.look) {
+      body.look.setStream(streamFor(name));
+      body.look.setGather(name === 'ascend');
+      if (BIG_MOVES.has(name)) body.look.excite(0.6);
+    }
   }
 
   /** A boss move's hit moment. */
@@ -598,6 +859,38 @@ export class CreatureField implements LockSource {
     pose.sinceHit = 0;
     pose.sinceTell = 0;
     body.yaw = yaw;
+    body.look?.setStream(null);
+    if (BIG_MOVES.has(name)) body.look?.excite(1);
+    if (name === 'meteorDive') {
+      // It lands on the impact point, out of the sky.
+      pose.tx = x;
+      pose.tz = z;
+      pose.landedFor = 0;
+      pose.hidden = false;
+      body.look?.setHidden(false);
+      this.playClip(body, 'Idle_HitReact1', { once: true, seconds: 0.8 });
+      return;
+    }
+    if (name === 'ascend') {
+      // The awakening crashes down here, out of the sky: phase 2 from now on (the server's 'b' says so too).
+      pose.tx = x;
+      pose.tz = z;
+      pose.landedFor = 0;
+      pose.hidden = false;
+      body.look?.setHidden(false);
+      body.look?.setGather(false);
+      this.awaken(body, pose);
+      body.look?.burst();
+      this.playClip(body, 'Idle_HitReact1', { once: true, seconds: 1.1 });
+      // As it hauls itself up out of the crater, a roar at the sky.
+      sound.playGame('boss-roar', { x, z, duck: 0.3, delay: 1.35, pitch: 0.85 });
+      return;
+    }
+    if (name === 'binaryRain') {
+      // Still bellowing at the sky as the glyphs come down.
+      this.playClip(body, 'Idle');
+      return;
+    }
     if (name === 'swipe') {
       // The windup left the headbutt drawn back, so the sweep carries on from there, fast.
       if (body.action && body.clipName === body.spec.attack) {
@@ -650,6 +943,7 @@ export class CreatureField implements LockSource {
       bar: null, barUntil: 0, added: 0, addedAt: 0,
       animRate: kind.behavior === 'boss' ? BOSS_ANIM_RATE : 1,
       boss: kind.behavior === 'boss' ? newPose() : null,
+      look: null,
     };
     if (body.boss) sound.preloadBoss();
     void this.loadModel(body);
@@ -667,6 +961,13 @@ export class CreatureField implements LockSource {
     if (this.disposed || this.bodies.get(body.id) !== body) return;
     const model = cloneSkinned(file.scene);
     model.scale.setScalar(body.spec.scale);
+    // Only the boss with a look gets one, and only the first such boss gets the light.
+    let look: HartloffLook | null = null;
+    if (body.boss && body.spec.look === 'hartloff') {
+      const light = this.lightOwner === null ? this.bossLight : null;
+      if (light) this.lightOwner = body.id;
+      look = new HartloffLook(this.scene, light);
+    }
     model.traverse((object) => {
       const mesh = object as THREE.Mesh;
       if (!mesh.isMesh) return;
@@ -676,6 +977,12 @@ export class CreatureField implements LockSource {
         // Lambert like the characters, so they catch the same flat PS1 light. A copy per animal, for its own hit flash.
         const material = new THREE.MeshLambertMaterial({ map: standard.map, color: standard.color.clone().multiplyScalar(body.spec.lift ?? 1) });
         applyVertexSnap(material);
+        if (look && standard.emissiveMap) {
+          // The glow mask rides in the emissive slot; the look turns its channels into light.
+          material.emissiveMap = standard.emissiveMap;
+          material.emissive.setRGB(0, 0, 0);
+          patchHide(material, look.uniforms);
+        }
         body.materials.push(material);
         return material;
       };
@@ -683,8 +990,21 @@ export class CreatureField implements LockSource {
     });
     body.root.add(model);
     body.model = model;
-    if (body.boss) {
+    if (body.boss && look) {
+      const head = model.getObjectByName('Head') ?? null;
+      body.boss.head = head;
+      look.attach(model, head);
+      look.setPhase(body.boss.phase);
+      body.look = look;
+      const pending = this.pendingSpawns.get(body.id);
+      this.pendingSpawns.delete(body.id);
+      const since = pending ? (performance.now() - pending.at) / 1000 : Infinity;
+      if (pending && since < SPAWN_SECONDS && !body.dead) look.materialize(pending.x, pending.z, SPAWN_SECONDS - since);
+      if (body.dead) look.die();
+    } else if (body.boss) {
       this.addEyes(body.boss, model);
+    }
+    if (body.boss) {
       const bones = KNEEL_BONES.map((name) => model.getObjectByName(THREE.PropertyBinding.sanitizeNodeName(name)));
       if (bones.every((bone) => bone)) {
         body.boss.bones = bones.map((bone) => ({ bone: bone as THREE.Object3D, clean: (bone as THREE.Object3D).quaternion.clone() }));
@@ -793,6 +1113,17 @@ export class CreatureField implements LockSource {
       body.boss.move = null;
       body.boss.chargeLeft = 0;
       body.boss.dyingWait = 0;
+      // Death ends phase 2 and brings it down out of the sky, and takes its crater and dust with it.
+      this.fx.boss.reset(body.id);
+      stopAura(body.boss);
+      body.look?.setGather(false);
+      body.look?.setTrail(0);
+      body.boss.phase = 1;
+      body.boss.hidden = false;
+      body.boss.roarAge = -1;
+      body.boss.pulseAge = -1;
+      if (body.model) body.model.visible = true;
+      body.look?.die();
     } else {
       sound.playGame(body.spec.deathSound, { x: body.x, z: body.z });
     }
@@ -814,11 +1145,20 @@ export class CreatureField implements LockSource {
     if (body.bar) body.bar.root.style.display = 'none';
     if (body.boss) {
       stopRumble(body.boss);
+      stopAura(body.boss);
       const { head, eyes, bones } = body.boss;
       body.boss = { ...newPose(), head, eyes, bones };
       for (const eye of eyes) {
         eye.visible = true;
         eye.scale.setScalar(BOSS_EYE_SIZE);
+      }
+      if (body.model) body.model.visible = true;
+      if (body.look) {
+        body.look.revive();
+        const pending = this.pendingSpawns.get(body.id);
+        this.pendingSpawns.delete(body.id);
+        const since = pending ? (performance.now() - pending.at) / 1000 : Infinity;
+        if (pending && since < SPAWN_SECONDS) body.look.materialize(pending.x, pending.z, SPAWN_SECONDS - since);
       }
     }
   }
@@ -874,6 +1214,7 @@ export class CreatureField implements LockSource {
         if (body.boss) {
           this.fx.boss.deathBurst(body.x, body.z, body.spec.chest * 1.3);
           for (const eye of body.boss.eyes) eye.visible = false;
+          body.look?.vanish();
         }
         this.fx.dissolve(body.root, DISSOLVE_SECONDS, () => {
           body.burned = true;
@@ -916,6 +1257,8 @@ export class CreatureField implements LockSource {
       if (body.dead) this.kneelFade(body.boss, animSeconds, 1.5);
       this.placeBoss(body, body.boss, animSeconds);
       this.bendBones(body, body.boss);
+      this.fx.boss.bossAt(body.id, body.root.position.x, body.root.position.z, !body.dead && !body.boss.hidden);
+      body.look?.update(realSeconds, body.root.position.x, body.root.position.z, body.yaw);
     } else {
       this.placeAnimal(body, animSeconds, realSeconds);
     }
@@ -956,6 +1299,14 @@ export class CreatureField implements LockSource {
     let pivot = 0;
     let twist = 0;
     let roll = 0;
+    /** Neck bend (positive drops the nose) and the body's sink or rise, in meters. */
+    let neck = 0;
+    let lift = 0;
+    /** Set outright this frame instead of eased: the move's own motion. */
+    let direct = false;
+    /** Front hooves pawing or tucked, 0 to 1 each. */
+    let pawL = 0;
+    let pawR = 0;
     if (move !== 'charge' || pose.chargeLeft <= 0) stopRumble(pose);
     const kneeling = pose.stunned || pose.riseAge >= 0;
     if (pose.stunned) {
@@ -1029,13 +1380,184 @@ export class CreatureField implements LockSource {
           pitch = 0.08 * Math.max(0, 1 - pose.sinceHit * 3);
         }
         pivot = -hoof;
+      } else if (move === 'gravityWell') {
+        // Rears, slams down as the well opens, strains head-low against it, and is thrown back when it collapses.
+        const { pullSeconds } = BOSS_MOVES.gravityWell;
+        const slamAt = Math.max(0.2, windup - WELL_SLAM_SECONDS);
+        if (pose.sinceHit < 0 && pose.age < slamAt) {
+          const e = ease(pose.age / slamAt);
+          pitch = -WELL_REAR_RADIANS * e;
+          pivot = -hoof;
+          neck = -0.45 * e;
+          roll = Math.sin(pose.age * 29) * 0.02 * e;
+          direct = true;
+        } else if (pose.sinceHit < 0) {
+          pitch = -WELL_REAR_RADIANS + ease((pose.age - slamAt) / WELL_SLAM_SECONDS) * (WELL_REAR_RADIANS + 0.1);
+          pivot = -hoof;
+          neck = 0.2;
+          direct = true;
+        } else if (pose.pulseAge < 0 && pose.sinceHit < pullSeconds) {
+          const strain = Math.min(1, pose.sinceHit / pullSeconds);
+          pitch = 0.1 + 0.03 * strain;
+          pivot = hoof;
+          neck = 0.55;
+          lift = -0.35;
+          roll = Math.sin(pose.age * 33) * (0.015 + 0.025 * strain);
+          twist = Math.sin(pose.age * 2.1) * 0.06;
+          if (near) this.breathe(body, pose, seconds, 0.3);
+        } else {
+          if (pose.pulseAge < 0) pose.pulseAge = pose.sinceHit - pullSeconds;
+          const r = pose.pulseAge;
+          const kick = Math.sin(Math.min(1, r / 0.55) * Math.PI);
+          pitch = -0.24 * kick;
+          pivot = -hoof;
+          neck = -0.6 * kick;
+          lift = 0.2 * kick;
+        }
+        if (pose.pulseAge >= 0) pose.pulseAge += seconds;
+      } else if (move === 'binaryRain') {
+        // Head flung up, bellowing at the sky while glyphs stream off its horns; held as the first ones fall.
+        const e = pose.sinceHit < 0 ? ease(t * 1.7) : 1 - ease((pose.sinceHit - 0.45) / 0.5);
+        pitch = -0.14 * e;
+        pivot = -hoof;
+        neck = -1.05 * e;
+        roll = Math.sin(pose.age * 27) * 0.02 * e;
+        lift = 0.15 * e;
+      } else if (move === 'ascend') {
+        // The awakening. On the ground for the gather: reared high on its hind legs, head thrown back, trembling,
+        // front hooves pawing at the air; a crouch just before it goes; straight up out of sight (see placeBoss);
+        // down onto the landing; then sunk in its crater, heaving, until it hauls itself out with a roar.
+        const launchAt = ascendLaunchAt(pose);
+        const crouchAt = BOSS_MOVES.ascend.gatherSeconds - ASCEND_CROUCH_SECONDS;
+        if (pose.sinceHit < 0 && launchAt < 0) {
+          if (pose.age < crouchAt) {
+            const e = ease(pose.age / ASCEND_RISE_SECONDS);
+            const hold = Math.max(0, pose.age - ASCEND_RISE_SECONDS);
+            pitch = -ASCEND_REAR_RADIANS * e - Math.sin(hold * 3.1) * 0.03 * e;
+            pivot = -hoof;
+            neck = -1.0 * e - 0.08 * Math.sin(hold * 5.3) * e;
+            lift = 0.4 * e;
+            roll = Math.sin(pose.age * 31) * (0.02 + 0.02 * clamp01(hold / 1.2)) * e;
+            twist = Math.sin(pose.age * 1.7) * 0.08 * e;
+            pawL = e * Math.max(0, Math.sin(pose.age * 7.5));
+            pawR = e * Math.max(0, Math.sin(pose.age * 7.5 + Math.PI));
+            if (near) this.breathe(body, pose, seconds, 0.25);
+          } else {
+            // Gathering itself to spring: down from the rear into a deep crouch.
+            const c = ease((pose.age - crouchAt) / (ASCEND_CROUCH_SECONDS * 0.85));
+            pitch = -ASCEND_REAR_RADIANS * (1 - c) + 0.12 * c;
+            pivot = -hoof;
+            neck = -1.0 * (1 - c) + 0.35 * c;
+            lift = 0.4 * (1 - c) - 0.75 * c;
+            roll = Math.sin(pose.age * 40) * 0.03 * c;
+          }
+          direct = true;
+        } else if (pose.sinceHit < 0) {
+          if (!pose.tookOff) {
+            pose.tookOff = true;
+            this.onBossImpact?.(pose.startX, pose.startZ, 0.6);
+          }
+          // Up: nose to the sky, legs tucked. Down, in the last moment: nose first, legs reaching for the ground.
+          const falling = pose.windup - pose.age <= ASCEND_FALL_SECONDS;
+          pitch = falling ? 0.32 : -0.55;
+          pivot = falling ? hoof : -hoof;
+          neck = falling ? 0.45 : -0.5;
+          pawL = pawR = falling ? 0.3 : 1;
+          direct = true;
+        } else {
+          // Landed hard and sunk into its crater, heaving; then out of it with a roar at the sky.
+          const s = pose.sinceHit;
+          const roar = Math.sin(clamp01((s - 1.25) / 1.05) * Math.PI);
+          pitch = 0.08 + 0.18 * Math.exp(-s * 2.2) - 0.1 * roar;
+          pivot = roar > 0.3 ? -hoof : hoof;
+          lift = -1.25 * Math.exp(-s * 1.3) - 0.3 * (1 - ease((s - 1.1) / 0.9));
+          neck = 0.55 * Math.exp(-s * 1.4) + 0.2 * (1 - roar) * clamp01(s) - 1.0 * roar;
+          roll = Math.sin(s * 22) * 0.035 * Math.exp(-s * 2.5) + Math.sin(s * 30) * 0.02 * roar;
+          pawL = 0.35 * Math.exp(-s * 2);
+          pawR = 0.25 * Math.exp(-s * 2);
+          if (near) this.breathe(body, pose, seconds, 0.3);
+        }
+      } else if (move === 'meteorDive') {
+        // Crouches, launches out of sight, and comes down on the impact point in the last moment (see placeBoss).
+        const { crouchSeconds } = BOSS_MOVES.meteorDive;
+        if (pose.sinceHit < 0 && pose.age < crouchSeconds) {
+          const e = ease(pose.age / crouchSeconds);
+          pitch = 0.1 * e;
+          pivot = hoof;
+          neck = 0.3 * e;
+          lift = -0.7 * e;
+          roll = Math.sin(pose.age * 35) * 0.02 * e;
+          if (near) this.breathe(body, pose, seconds, 0.2);
+        } else if (pose.sinceHit < 0) {
+          if (!pose.tookOff) {
+            pose.tookOff = true;
+            if (near) this.fx.boss.takeOff(pose.startX, pose.startZ, size);
+            this.onBossImpact?.(pose.startX, pose.startZ, 0.5);
+          }
+          const falling = pose.age >= windup - DIVE_FALL_SECONDS;
+          pitch = falling ? 0.3 : -0.45;
+          pivot = falling ? hoof : -hoof;
+          neck = falling ? 0.4 : -0.4;
+          direct = true;
+        } else {
+          // Slammed into the ground and stuck there, heaving.
+          const s = pose.sinceHit;
+          pitch = 0.06 + 0.16 * Math.exp(-s * 2);
+          pivot = hoof;
+          neck = 0.18 + 0.45 * Math.exp(-s * 1.5);
+          lift = -0.9 * Math.exp(-s * 2.5) - 0.15;
+          roll = Math.sin(s * 22) * 0.03 * Math.exp(-s * 3);
+          if (near) this.breathe(body, pose, seconds, 0.35);
+        }
+      } else if (move === 'forkBomb') {
+        // Head low and horns forward while the orbs gather at their tips, then a toss of the head that flings them.
+        if (pose.sinceHit < 0) {
+          const e = ease(t * 1.5);
+          pitch = 0.15 * e;
+          pivot = hoof;
+          neck = 0.5 * e;
+          roll = Math.sin(pose.age * 35) * 0.03 * t;
+        } else {
+          const s = pose.sinceHit;
+          pitch = -0.08 * (1 - ease(s / 0.6));
+          pivot = hoof;
+          neck = 0.5 - 0.95 * ease(s / 0.16) + 0.45 * ease((s - 0.3) / 0.5);
+        }
       }
       const settle = move === 'charge' ? BOSS_SETTLE.charge + BOSS_MOVES.charge.length / BOSS_MOVES.charge.speed : BOSS_SETTLE[move];
       if (pose.sinceHit > settle || pose.age > windup + 4) {
         pose.move = null;
         pose.chargeLeft = 0;
         pose.landedFor = -1;
+        pose.pulseAge = -1;
+        pose.hidden = false;
+        body.look?.setStream(null);
       }
+    }
+    if (pose.roarAge >= 0) {
+      // The opening roar: head thrown up, a bellow and a burst of breath. A move cuts it short.
+      const before = pose.roarAge;
+      pose.roarAge += seconds;
+      const r = pose.roarAge;
+      const e = ease(r / 0.3) * (1 - ease((r - ROAR_SECONDS + 0.4) / 0.4));
+      if (!move && !kneeling) {
+        pitch = -0.12 * e;
+        pivot = -body.kind.radius * BOSS_HOOF_SHARE;
+        neck = -0.95 * e;
+        roll = Math.sin(r * 26) * 0.025 * e;
+        lift = 0.12 * e;
+      }
+      if (near && before < 0.3 && r >= 0.3 && pose.head) {
+        for (let i = 0; i < 3; i += 1) {
+          snout.set(0, BOSS_SNOUT_FORWARD, 0);
+          pose.head.localToWorld(snout);
+          this.fx.boss.breath(snout.x, snout.y + i * 0.3, snout.z, Math.sin(body.yaw), Math.cos(body.yaw));
+        }
+        snout.set(0, BOSS_SNOUT_FORWARD, 0);
+        pose.head.localToWorld(snout);
+        this.fx.boss.snort(snout.x, snout.y, snout.z, Math.sin(body.yaw), Math.cos(body.yaw));
+      }
+      if (r >= ROAR_SECONDS || move) pose.roarAge = -1;
     }
     // The leap and the stomp set their lean outright, as they're the move; everything else eases.
     if (kneeling) {
@@ -1045,12 +1567,32 @@ export class CreatureField implements LockSource {
       pose.twist = pose.kneelTwist;
       pose.roll = pose.kneelRoll;
     } else {
-      const direct = (move === 'leap' && pose.tookOff && pose.sinceHit < 0) || (move === 'stomp' && pose.sinceHit < 0);
+      direct = direct || (move === 'leap' && pose.tookOff && pose.sinceHit < 0) || (move === 'stomp' && pose.sinceHit < 0);
       const rate = direct ? 1 : Math.min(1, seconds * 9);
       pose.pitch += (pitch - pose.pitch) * rate;
       pose.pivot += (pivot - pose.pivot) * rate;
       pose.twist += (twist - pose.twist) * Math.min(1, seconds * 14);
       pose.roll += (roll - pose.roll) * Math.min(1, seconds * 20);
+    }
+    // Down on its knees the neck belongs to the collapse; otherwise it eases toward what the move wants.
+    pose.neck += ((kneeling ? 0 : neck) - pose.neck) * Math.min(1, seconds * (direct ? 14 : 8));
+    pose.lift += ((kneeling ? 0 : lift) - pose.lift) * Math.min(1, seconds * (direct ? 14 : 7));
+    pose.pawL += ((kneeling ? 0 : pawL) - pose.pawL) * Math.min(1, seconds * 16);
+    pose.pawR += ((kneeling ? 0 : pawR) - pose.pawR) * Math.min(1, seconds * 16);
+
+    // Awakened: embers streaming off its horns and hooves whenever it moves fast, and its aura's crackle with it.
+    if (pose.aura) pose.aura.setPosition(body.x, body.z);
+    if (body.look) {
+      let trail = 0;
+      if (pose.phase === 2 && !kneeling) {
+        if (body.state === CreatureState.Run) trail = 1;
+        else if (body.state === CreatureState.Walk) trail = 0.3;
+        if (move === 'charge' && pose.chargeLeft > 0) trail = 1;
+        if (move === 'leap' && pose.tookOff && pose.sinceHit < 0) trail = 1;
+        if (move === 'meteorDive' && pose.sinceHit < 0 && pose.age >= BOSS_MOVES.meteorDive.crouchSeconds) trail = 1;
+        if (move === 'swipe' && pose.sinceHit >= 0 && pose.sinceHit < 0.4) trail = 0.7;
+      }
+      body.look.setTrail(trail);
     }
 
     if (!near) return;
@@ -1205,13 +1747,18 @@ export class CreatureField implements LockSource {
     const { bones } = pose;
     if (!model || bones.length !== KNEEL_BONES.length) return;
     for (const entry of bones) entry.clean.copy(entry.bone.quaternion);
-    if (Math.abs(pose.legL) + Math.abs(pose.legR) + Math.abs(pose.headDown) < 1e-3) return;
+    if (Math.abs(pose.legL) + Math.abs(pose.legR) + Math.abs(pose.headDown) + Math.abs(pose.neck) + pose.pawL + pose.pawR < 1e-3) return;
     const head = pose.headDown;
-    const angles = [
-      BOSS_KNEEL_UPPER_LEG * pose.legL, BOSS_KNEEL_LOWER_LEG * pose.legL,
-      BOSS_KNEEL_UPPER_LEG * pose.legR, BOSS_KNEEL_LOWER_LEG * pose.legR,
-      BOSS_KNEEL_NECK[0] * head, BOSS_KNEEL_NECK[1] * head, BOSS_KNEEL_NECK[2] * head, BOSS_KNEEL_HEAD * head,
-    ];
+    const neck = pose.neck;
+    const angles = bendAngles;
+    angles[0] = BOSS_KNEEL_UPPER_LEG * pose.legL + PAW_UPPER * pose.pawL;
+    angles[1] = BOSS_KNEEL_LOWER_LEG * pose.legL + PAW_LOWER * pose.pawL;
+    angles[2] = BOSS_KNEEL_UPPER_LEG * pose.legR + PAW_UPPER * pose.pawR;
+    angles[3] = BOSS_KNEEL_LOWER_LEG * pose.legR + PAW_LOWER * pose.pawR;
+    angles[4] = BOSS_KNEEL_NECK[0] * head + NECK_SHARE[0] * neck;
+    angles[5] = BOSS_KNEEL_NECK[1] * head + NECK_SHARE[1] * neck;
+    angles[6] = BOSS_KNEEL_NECK[2] * head + NECK_SHARE[2] * neck;
+    angles[7] = BOSS_KNEEL_HEAD * head + NECK_SHARE[3] * neck;
     // About the body's own side axis, so each joint folds in the plane the bull faces whatever its bones' axes are.
     model.getWorldQuaternion(modelTurn);
     for (let i = 0; i < bones.length; i += 1) {
@@ -1296,6 +1843,8 @@ export class CreatureField implements LockSource {
       if (!kneeling) pose.pivot -= pose.pivot * rate;
       pose.twist -= pose.twist * rate;
       pose.roll -= pose.roll * rate;
+      pose.neck -= pose.neck * rate;
+      pose.lift -= pose.lift * rate;
     }
     if (pose.move === 'leap' && !body.dead) {
       const air = BOSS_MOVES.leap.airSeconds;
@@ -1316,14 +1865,75 @@ export class CreatureField implements LockSource {
         }
       }
     }
+    let hidden = false;
+    if (pose.move === 'meteorDive' && !body.dead) {
+      const { crouchSeconds } = BOSS_MOVES.meteorDive;
+      const fallAt = pose.windup - DIVE_FALL_SECONDS;
+      if (pose.sinceHit < 0 && pose.age >= crouchSeconds) {
+        if (pose.age < fallAt) {
+          // Straight up from where it stood, fast, then out of sight while the landing point follows its target.
+          const u = Math.min(1, (pose.age - crouchSeconds) / DIVE_LAUNCH_SECONDS);
+          y = DIVE_HEIGHT * (1 - (1 - u) * (1 - u));
+          hidden = u >= DIVE_HIDE_SHARE;
+          body.x = hidden ? pose.tx : pose.startX;
+          body.z = hidden ? pose.tz : pose.startZ;
+        } else {
+          // Down onto the impact point in the last moment before the hit, still falling if the hit is late.
+          const f = Math.min(1, (pose.age - fallAt) / DIVE_FALL_SECONDS);
+          y = DIVE_HEIGHT * (1 - f) * (1 - f * 0.4);
+          body.x = pose.tx;
+          body.z = pose.tz;
+        }
+      } else if (pose.landedFor >= 0) {
+        pose.landedFor += animSeconds;
+        if (pose.landedFor < BOSS_LAND_HOLD_SECONDS && Math.hypot(body.x - pose.tx, body.z - pose.tz) > 2) {
+          body.x = pose.tx;
+          body.z = pose.tz;
+        } else {
+          pose.landedFor = -1;
+        }
+      }
+    }
+    if (pose.move === 'ascend' && !body.dead) {
+      const launchAt = ascendLaunchAt(pose);
+      if (pose.sinceHit < 0 && launchAt >= 0) {
+        const left = pose.windup - pose.age;
+        if (left > ASCEND_FALL_SECONDS) {
+          // Straight up from where it stood, faster and faster, out of sight; then it waits over its landing.
+          const u = Math.min(1, (pose.age - launchAt) / ASCEND_LAUNCH_SECONDS);
+          y = METEOR_HEIGHT * (0.45 * u + 0.55 * u * u);
+          hidden = u >= ASCEND_HIDE_SHARE;
+          body.x = hidden ? pose.tx : pose.startX;
+          body.z = hidden ? pose.tz : pose.startZ;
+        } else {
+          // Down out of the sky onto the landing, on the falling streak's own curve, still falling if the hit is late.
+          y = METEOR_HEIGHT * Math.pow(Math.max(0, left) / METEOR_SECONDS, 0.75);
+          body.x = pose.tx;
+          body.z = pose.tz;
+        }
+      } else if (pose.landedFor >= 0) {
+        pose.landedFor += animSeconds;
+        if (pose.landedFor < BOSS_LAND_HOLD_SECONDS && Math.hypot(body.x - pose.tx, body.z - pose.tz) > 2) {
+          body.x = pose.tx;
+          body.z = pose.tz;
+        } else {
+          pose.landedFor = -1;
+        }
+      }
+    }
+    if (hidden !== pose.hidden) {
+      pose.hidden = hidden;
+      body.look?.setHidden(hidden);
+    }
     body.root.position.set(body.x + body.recoilX * 0.3, y, body.z + body.recoilZ * 0.3);
     body.root.rotation.y = body.yaw;
     const model = body.model;
     if (!model) return;
+    model.visible = !hidden;
     const pitch = pose.pitch;
     // Rotating about a hoof instead of its middle, so rearing lifts the front and keeps the back feet down.
     model.rotation.set(pitch, pose.twist, pose.roll);
-    model.position.set(0, pose.pivot * Math.sin(pitch) + pose.kneelLift, pose.pivot * (1 - Math.cos(pitch)));
+    model.position.set(0, pose.pivot * Math.sin(pitch) + pose.kneelLift + pose.lift, pose.pivot * (1 - Math.cos(pitch)));
   }
 
   private writeFlash(body: Body, amount: number): void {
@@ -1397,8 +2007,15 @@ export class CreatureField implements LockSource {
     this.bodies.delete(body.id);
     if (body.boss) {
       this.fx.boss.clear(body.id);
+      this.fx.boss.bossAt(body.id, body.x, body.z, false);
       stopRumble(body.boss);
+      stopAura(body.boss);
     }
+    if (body.look) {
+      body.look.dispose();
+      body.look = null;
+    }
+    if (this.lightOwner === body.id) this.lightOwner = null;
     this.fx.undissolve(body.root);
     this.scene.remove(body.root);
     body.bar?.root.remove();
@@ -1437,6 +2054,9 @@ export class CreatureField implements LockSource {
       }, () => undefined);
     }
     files.clear();
+    this.pendingSpawns.clear();
+    this.scene.remove(this.bossLight);
+    this.bossLight.dispose();
     this.eyeMaterial?.dispose();
     this.eyeTexture?.dispose();
     this.eyeMaterial = null;

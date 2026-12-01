@@ -1,0 +1,22 @@
+<!doctype html>
+<!-- A development tool for the fog gate and the demo's new sounds. Only the Vite dev server serves it:
+     open http://localhost:5173/fog-lab.html. It isn't part of the production build. -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Fog gate lab</title>
+    <style>
+      html, body { margin: 0; height: 100%; background: #111; color: #eee; font: 13px sans-serif; overflow: hidden; }
+      canvas { display: block; width: 100vw; height: 100vh; }
+      #bar { position: fixed; top: 6px; left: 6px; right: 6px; display: flex; flex-wrap: wrap; gap: 4px; }
+      button { font: inherit; padding: 3px 7px; background: #2a2622; color: #eed; border: 1px solid #554; cursor: pointer; }
+      #prompt { position: fixed; bottom: 18px; left: 0; right: 0; text-align: center; font-size: 16px; color: #f3e3b8; }
+    </style>
+  </head>
+  <body>
+    <canvas id="view"></canvas>
+    <div id="bar"></div>
+    <div id="prompt"></div>
+    <script type="module" src="/src/game/fogLab.ts"></script>
+  </body>
+</html>

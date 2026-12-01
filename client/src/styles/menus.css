@@ -1,0 +1,572 @@
+/*
+ * The game's menus (SPEC2.md section 7.4): the grace menu, Level Up, Load Save, the map's travel bar, Settings and
+ * the pause card all use these tokens and classes, so they read as one set. Everything scales with the screen.
+ * The highlight is one look for the mouse (hover), the keyboard (focus) and the controller (ui/padNav.ts focus):
+ * a gold bar on the left and a soft gold fill. Rows carry data-pad-noring and data-pad-noscale so pad.css leaves
+ * them to this file.
+ */
+
+:root {
+  --menu-pad: clamp(16px, 2.2vw, 32px);
+  --menu-gap: clamp(8px, 1vw, 14px);
+  --menu-title: clamp(1.4rem, 2.4vw, 2.2rem);
+  --menu-text: clamp(1rem, 1.2vw, 1.2rem);
+  --menu-small: clamp(0.85rem, 1vw, 0.95rem);
+  --menu-row-h: clamp(44px, 5.2vh, 56px);
+  --menu-radius: 4px;
+  --menu-bg: rgba(10, 9, 8, 0.92);
+  --menu-card: var(--surface-2);
+  --menu-line: var(--line);
+  --menu-highlight: rgba(201, 164, 92, 0.14);
+  --menu-highlight-bar: var(--gold-bright);
+  --menu-hints-room: 0px;
+}
+
+/* A controller's hint bar runs along the bottom, so full-height menus keep clear of it. */
+html.pad-active {
+  --menu-hints-room: 56px;
+}
+
+/* ---------- Panel and headings ---------- */
+
+.menu-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--menu-gap);
+  min-height: 0;
+  padding: var(--menu-pad);
+  background: linear-gradient(180deg, rgba(22, 19, 14, 0.94), var(--menu-bg));
+  box-shadow:
+    inset 0 0 0 1px var(--menu-line),
+    0 0 60px rgba(0, 0, 0, 0.65);
+  color: var(--text);
+  font-family: var(--font-body);
+  font-size: var(--menu-text);
+  line-height: 1.45;
+}
+
+.menu-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--menu-gap);
+}
+
+.menu-title {
+  margin: 0;
+  color: var(--gold-bright);
+  font-family: var(--font-display);
+  font-size: var(--menu-title);
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  line-height: 1.15;
+  text-transform: uppercase;
+  text-shadow: 0 0 18px var(--glow);
+}
+
+.menu-subtitle {
+  margin: 0;
+  color: var(--text-2);
+  font-size: var(--menu-small);
+  line-height: 1.45;
+}
+
+.menu-heading {
+  margin: 0 0 calc(var(--menu-gap) * 0.6);
+  color: var(--gold);
+  font-family: var(--font-display);
+  font-size: var(--menu-small);
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+
+.menu-rule {
+  height: 1px;
+  margin: calc(var(--menu-gap) * 0.4) 0;
+  border: 0;
+  background: linear-gradient(90deg, var(--gold-deep), rgba(125, 95, 43, 0));
+}
+
+.menu-dust {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  color: var(--gold-pale);
+  font-variant-numeric: tabular-nums;
+}
+
+.menu-dust strong {
+  color: var(--gold-bright);
+}
+
+.menu-note {
+  min-height: 1.45em;
+  margin: 0;
+  color: var(--text-2);
+  font-size: var(--menu-small);
+}
+
+.menu-note--warn {
+  color: #e2a48f;
+}
+
+.menu-error {
+  margin: 0;
+  padding: 8px 12px;
+  border-left: 3px solid var(--blood-bright);
+  background: rgba(138, 47, 47, 0.18);
+  color: #f0c4b8;
+  font-size: var(--menu-small);
+}
+
+/* ---------- Tabs ---------- */
+
+.menu-tabs {
+  display: flex;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  border-bottom: 1px solid var(--menu-line);
+  list-style: none;
+}
+
+.menu-tab {
+  flex: 1 1 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: calc(var(--menu-row-h) * 0.85);
+  padding: 0 calc(var(--menu-pad) * 0.4);
+  border: 0;
+  background: transparent;
+  box-shadow: inset 0 -2px 0 transparent;
+  color: var(--text-2);
+  font-family: var(--font-display);
+  font-size: var(--menu-small);
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  cursor: pointer;
+  transition:
+    color 0.15s ease,
+    background-color 0.15s ease,
+    box-shadow 0.15s ease;
+}
+
+.menu-tab:hover,
+.menu-tab:focus-visible,
+html.pad-active .menu-tab:focus {
+  outline: none;
+  background: var(--menu-highlight);
+  color: var(--gold-pale);
+}
+
+.menu-tab--on {
+  box-shadow: inset 0 -2px 0 var(--menu-highlight-bar);
+  background: linear-gradient(180deg, rgba(201, 164, 92, 0), var(--menu-highlight));
+  color: var(--gold-bright);
+}
+
+/* The shoulder-button pictures at each end of the tab row, only on a controller. */
+.menu-tabs__pad {
+  display: none;
+  align-items: center;
+  padding: 0 4px;
+}
+
+html.pad-active .menu-tabs__pad {
+  display: inline-flex;
+}
+
+.menu-tabs__pad .input-glyph {
+  width: 30px;
+  height: 30px;
+}
+
+/* ---------- Lists and rows ---------- */
+
+.menu-list {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.menu-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: var(--menu-gap);
+  width: 100%;
+  min-height: var(--menu-row-h);
+  padding: 4px calc(var(--menu-pad) * 0.6);
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text);
+  font-family: var(--font-body);
+  font-size: var(--menu-text);
+  line-height: 1.3;
+  text-align: left;
+  text-decoration: none;
+  cursor: pointer;
+  transition:
+    background-color 0.15s ease,
+    color 0.15s ease;
+}
+
+.menu-row::before {
+  content: '';
+  position: absolute;
+  top: 6px;
+  bottom: 6px;
+  left: 0;
+  width: 3px;
+  background: var(--menu-highlight-bar);
+  box-shadow: 0 0 10px var(--glow);
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+
+.menu-row:hover,
+.menu-row:focus-visible,
+.menu-row--on,
+html.pad-active .menu-row:focus {
+  outline: none;
+  background: linear-gradient(90deg, var(--menu-highlight), rgba(201, 164, 92, 0.04) 85%, transparent);
+  color: var(--gold-pale);
+}
+
+.menu-row:hover::before,
+.menu-row:focus-visible::before,
+.menu-row--on::before,
+html.pad-active .menu-row:focus::before {
+  opacity: 1;
+}
+
+/* A keyboard focus ring that the mouse never sees. */
+.menu-row:focus-visible {
+  box-shadow: inset 0 0 0 1px rgba(236, 213, 155, 0.35);
+}
+
+.menu-row--disabled,
+.menu-row--disabled:hover {
+  color: var(--muted);
+  cursor: default;
+}
+
+.menu-row__label {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.menu-row__help {
+  color: var(--muted);
+  font-size: var(--menu-small);
+  line-height: 1.3;
+}
+
+.menu-row:is(:hover, :focus-visible, .menu-row--on) .menu-row__help,
+html.pad-active .menu-row:focus .menu-row__help {
+  color: var(--text-2);
+}
+
+.menu-value {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  color: var(--gold-pale);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.menu-value--up {
+  color: var(--gold-bright);
+  text-shadow: 0 0 10px var(--glow);
+}
+
+.menu-value__arrow {
+  color: var(--muted);
+}
+
+/* The ‹ › buttons that step a value. */
+.menu-step {
+  display: inline-grid;
+  place-items: center;
+  width: calc(var(--menu-row-h) * 0.62);
+  height: calc(var(--menu-row-h) * 0.62);
+  padding: 0;
+  border: 0;
+  border-radius: var(--menu-radius);
+  background: rgba(201, 164, 92, 0.08);
+  color: var(--gold-bright);
+  font-family: var(--font-body);
+  font-size: calc(var(--menu-text) * 1.3);
+  line-height: 1;
+  cursor: pointer;
+  transition:
+    background-color 0.15s ease,
+    opacity 0.15s ease;
+}
+
+.menu-step:hover:not(:disabled) {
+  background: rgba(201, 164, 92, 0.24);
+}
+
+.menu-step:disabled {
+  opacity: 0.22;
+  cursor: default;
+}
+
+/* ---------- Segmented choice (Low / Medium / High, On / Off) ---------- */
+
+.menu-segments {
+  display: inline-flex;
+  margin-left: auto;
+  padding: 2px;
+  border-radius: var(--menu-radius);
+  background: rgba(0, 0, 0, 0.35);
+  box-shadow: inset 0 0 0 1px var(--menu-line);
+}
+
+.menu-segment {
+  min-width: clamp(56px, 5.5vw, 84px);
+  min-height: calc(var(--menu-row-h) * 0.66);
+  padding: 0 10px;
+  border: 0;
+  border-radius: calc(var(--menu-radius) - 1px);
+  background: transparent;
+  color: var(--text-2);
+  font-family: var(--font-display);
+  font-size: var(--menu-small);
+  letter-spacing: 0.06em;
+  cursor: pointer;
+  transition:
+    background-color 0.15s ease,
+    color 0.15s ease;
+}
+
+.menu-segment:hover {
+  color: var(--gold-pale);
+}
+
+.menu-segment--on {
+  background: linear-gradient(180deg, rgba(236, 200, 120, 0.3), rgba(201, 164, 92, 0.16));
+  box-shadow: inset 0 0 0 1px var(--gold);
+  color: var(--gold-bright);
+}
+
+/* ---------- Slider ---------- */
+
+.menu-slider {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.menu-slider__track {
+  position: relative;
+  width: clamp(90px, 12vw, 200px);
+  height: 6px;
+  border-radius: 3px;
+  background: rgba(0, 0, 0, 0.5);
+  box-shadow: inset 0 0 0 1px var(--menu-line);
+  cursor: pointer;
+}
+
+.menu-slider__fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  border-radius: 3px;
+  background: linear-gradient(90deg, var(--gold-deep), var(--gold-bright));
+}
+
+.menu-slider__knob {
+  position: absolute;
+  top: 50%;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--gold-pale);
+  box-shadow: 0 0 8px var(--glow);
+  translate: -50% -50%;
+}
+
+.menu-slider__value {
+  min-width: 4.2em;
+  color: var(--gold-pale);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+/* ---------- Cards and buttons ---------- */
+
+.menu-card {
+  display: flex;
+  flex-direction: column;
+  gap: calc(var(--menu-gap) * 0.8);
+  min-height: 0;
+  padding: calc(var(--menu-pad) * 0.8);
+  border-radius: var(--menu-radius);
+  background: linear-gradient(180deg, rgba(24, 21, 16, 0.92), rgba(14, 12, 9, 0.92));
+  box-shadow: inset 0 0 0 1px var(--menu-line);
+}
+
+.menu-facts {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+}
+
+.menu-facts > div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--menu-gap);
+}
+
+.menu-facts dt {
+  color: var(--text-2);
+}
+
+.menu-facts dd {
+  margin: 0;
+  color: var(--gold-pale);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.menu-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--menu-gap);
+}
+
+.menu-actions .btn,
+.menu-panel .btn {
+  min-height: calc(var(--menu-row-h) * 0.82);
+  font-size: var(--menu-small);
+}
+
+.menu-actions .btn .input-glyph {
+  width: 24px;
+  height: 24px;
+}
+
+/* ---------- Dialog ---------- */
+
+.menu-dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: grid;
+  place-items: center;
+  padding: var(--menu-pad);
+  background: rgba(3, 2, 1, 0.72);
+  animation: menu-fade-in 0.14s ease both;
+}
+
+.menu-dialog {
+  display: grid;
+  gap: var(--menu-gap);
+  width: min(94vw, 36rem);
+  padding: var(--menu-pad);
+  background: linear-gradient(180deg, rgba(30, 25, 18, 0.98), rgba(12, 10, 8, 0.98));
+  box-shadow:
+    inset 0 0 0 1px var(--gold),
+    0 20px 80px rgba(0, 0, 0, 0.8);
+  font-size: var(--menu-text);
+}
+
+.menu-dialog p {
+  margin: 0;
+  color: var(--gold-pale);
+}
+
+.menu-dialog--danger {
+  box-shadow:
+    inset 0 0 0 1px var(--blood-bright),
+    0 20px 80px rgba(0, 0, 0, 0.8);
+}
+
+.btn.btn--danger {
+  border-color: var(--blood-bright);
+  background: linear-gradient(180deg, #9b3934, #6b2420);
+  color: #fbe6dc;
+}
+
+.btn.btn--danger:hover:not(:disabled) {
+  background: linear-gradient(180deg, #b0433d, #7b2a25);
+}
+
+@keyframes menu-fade-in {
+  from {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .menu-row,
+  .menu-row::before,
+  .menu-tab,
+  .menu-step,
+  .menu-segment,
+  .menu-dialog-backdrop {
+    transition: none;
+    animation: none;
+  }
+}
+
+/* ---------- Settings (components/SettingsPanel.tsx) ---------- */
+
+.settings {
+  overflow-y: auto;
+}
+
+.settings__tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.settings__tabs .menu-tabs {
+  flex: 1;
+  min-width: 0;
+}
+
+.settings__rows {
+  min-height: calc(var(--menu-row-h) * 5);
+  align-content: start;
+}
+
+.settings__row {
+  flex-wrap: wrap;
+  cursor: default;
+  padding-block: 6px;
+}
+
+.settings__foot {
+  align-items: center;
+}
+
+.settings__saved {
+  color: var(--muted);
+}
+
+@media (max-width: 620px) {
+  .settings__row .menu-segments,
+  .settings__row .menu-slider {
+    margin-left: 0;
+  }
+
+  .menu-tab {
+    letter-spacing: 0.04em;
+  }
+}

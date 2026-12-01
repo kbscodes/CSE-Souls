@@ -1,20 +1,27 @@
 /**
  * Builds client/public/map/world.webp, the painted picture under the world map screen, and surround.webp,
- * the dimmer mountains that fill the window around it.
+ * the dimmer wooded hills that fill the window around it.
  *
- * It renders the real 3D world from straight above through the map lab page, so every tree, wall and
- * wall is where it is in the game, then paints them onto an invented land: the simulation is flat, so the
- * hills here are for reading the land only. The picture covers MAP.bounds exactly, north at the top.
+ * It renders the real 3D world from straight above through the map lab page, so every tree, wall and ruin is
+ * where it is in the game, then paints them onto an invented land: the game's ground is flat where you walk, so
+ * the hills here are for reading the land only. The woods edge in shared/layout.ts is the edge of the valley
+ * floor, and outside it the ground climbs into wooded hills. The picture covers MAP.bounds exactly, north up.
  *
- * Needs: the Vite dev server running (npm run dev in client/), Chrome, sharp and playwright-core.
- *        Modules are looked for here, in server/node_modules, and in $TOOL_MODULES.
- * Run:   node tools/build-world-map.mjs            renders, then paints (about a minute)
- *        node tools/build-world-map.mjs --reuse    paints again from the last renders, for tuning colors
- *        node tools/build-world-map.mjs --out=x.webp --lab=http://localhost:5173/map-lab.html
+ * Needs: Google Chrome, and sharp and esbuild (looked for in server/ and client/ node_modules, and $TOOL_MODULES).
+ *        Chrome is driven over the DevTools protocol with Node's own WebSocket, so no browser package is needed.
+ *        The Vite dev server is used if it answers, or started in the background (and left running) if not.
+ * Run:   node tools/build-world-map.mjs              renders, then paints (a few minutes on a software renderer)
+ *        node tools/build-world-map.mjs --reuse      paints again from the last renders, for tuning colors
+ *        node tools/build-world-map.mjs --data-only  paints from the map data alone, without Chrome
+ *        Options: --url=http://localhost:5173  --lab=<url of map-lab.html>  --out=<world.webp path>
+ *                 --chrome=<Chrome binary>  --profile=<Chrome profile folder>  --cache=<folder for the renders>
+ * If Chrome can't render, it paints from the map data alone, so a correct map always comes out.
  * It also prints how far each Binary Grace's bonfire sits from where the map says it is, in pixels.
  */
+import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -22,12 +29,16 @@ import { fileURLToPath } from 'node:url';
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const option = (name, fallback) => process.argv.find((arg) => arg.startsWith(`--${name}=`))?.split('=').slice(1).join('=') ?? fallback;
 const REUSE = process.argv.includes('--reuse');
+const DATA_ONLY = process.argv.includes('--data-only');
 const OUT = resolve(option('out', join(ROOT, 'client/public/map/world.webp')));
-const LAB = option('lab', 'http://localhost:5173/map-lab.html');
-const CACHE = join(tmpdir(), 'cse-world-map');
+const BASE_URL = option('url', 'http://localhost:5173').replace(/\/$/, '');
+const LAB = option('lab', `${BASE_URL}/map-lab.html`);
+const CACHE = resolve(option('cache', join(tmpdir(), 'cse-world-map-v4')));
+const CHROME = option('chrome', '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome');
+const PROFILE = resolve(option('profile', join(tmpdir(), 'cse-world-map-chrome')));
 
 function need(name) {
-  const places = [import.meta.url, join(ROOT, 'server/package.json'), join(process.env.TOOL_MODULES ?? ROOT, '_.js')];
+  const places = [import.meta.url, join(ROOT, 'server/package.json'), join(ROOT, 'client/package.json'), join(process.env.TOOL_MODULES ?? ROOT, '_.js')];
   for (const place of places) {
     try {
       return createRequire(place)(name);
@@ -35,23 +46,35 @@ function need(name) {
       // The next place might have it.
     }
   }
-  throw new Error(`Can't find ${name}. Run npm i --no-save ${name}, or point TOOL_MODULES at a node_modules folder that has it.`);
+  throw new Error(`Can't find ${name}. It comes with server/ or client/ (npm ci there), or point TOOL_MODULES at a node_modules folder that has it.`);
 }
 const sharp = need('sharp');
 
+/** Loads one of the shared TypeScript files. They only import types, so stripping the types is all it takes. */
+async function loadShared(name) {
+  const { transformSync } = need('esbuild');
+  const { code } = transformSync(readFileSync(join(ROOT, 'shared', name), 'utf8'), { loader: 'ts', format: 'esm' });
+  return import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
+}
+const LAYOUT = await loadShared('layout.ts');
+const { MAP } = await loadShared('mapData.ts');
+
 /* ---------- What the picture is ---------- */
 
-/** Rendered big and shrunk, which gives clean edges on thin branches and wall tops. */
-const RENDER = { width: 3932, height: 4096 };
-const W = 2304;
-const H = 2400;
+const { minX: MIN_X, maxX: MAX_X, minZ: MIN_Z, maxZ: MAX_Z } = MAP.bounds;
+/** Pixels per meter on the sheet. The map screen lets you zoom to a little past this. */
+const PPM = 8;
+const W = Math.round((MAX_X - MIN_X) * PPM);
+const H = Math.round((MAX_Z - MIN_Z) * PPM);
+/** Rendered bigger and shrunk, which gives clean edges on thin branches and wall tops. */
+const RENDER = { width: W * 2, height: H * 2 };
 /** Lights the invented relief: northwest and fairly low, the way shaded relief maps are lit, so that ranges read. */
 const SUN = norm([-1, 1.3, -1]);
-/** Lights the render: nearly overhead, as a low sun's long tower shadows read as stripes across the map. */
+/** Lights the render: nearly overhead, as a low sun's long shadows read as stripes across the map. */
 const RENDER_SUN = norm([-0.1, 1, -0.13]);
 const KINDS = {
-  /** Anything that isn't a plant or a stone: the castle, ruins, walls and huts, and the castle's core, which has no name. */
-  built: '^(?!tree_|bush|fern|grass|mushroom|log_|stump_|rock_|plant|flower|dead_)',
+  /** Anything that isn't a plant or a stone: walls, ruins, relics and camps. */
+  built: '^(?!tree_|bush|fern|grass|mushroom|log_|stump_|rock_|plant|flower|dead_|hills)',
   bonfire: '^bonfire',
 };
 
@@ -64,51 +87,205 @@ function smooth(from, to, value) {
   return t * t * (3 - 2 * t);
 }
 const mix = (a, b, t) => a + (b - a) * t;
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
-/* ---------- Rendering, through the map lab ---------- */
+/* ---------- Chrome, over the DevTools protocol ---------- */
+
+async function answers(url) {
+  try {
+    const response = await fetch(url, { signal: AbortSignal.timeout(4000) });
+    return response.ok;
+  } catch {
+    return false;
+  }
+}
+
+/** Uses a running Vite dev server, or starts one in the background and leaves it running for next time. */
+async function ensureDevServer() {
+  if (await answers(LAB)) return;
+  if (!/^http:\/\/(localhost|127\.0\.0\.1):5173$/.test(BASE_URL)) throw new Error(`Nothing answers at ${LAB}.`);
+  mkdirSync(CACHE, { recursive: true });
+  const log = openSync(join(CACHE, 'vite.log'), 'a');
+  console.log(`starting the Vite dev server (log: ${join(CACHE, 'vite.log')})`);
+  const vite = spawn('npx', ['vite', '--port', '5173', '--strictPort'], { cwd: join(ROOT, 'client'), detached: true, stdio: ['ignore', log, log] });
+  vite.unref();
+  for (let tries = 0; tries < 90; tries += 1) {
+    await sleep(1000);
+    if (await answers(LAB)) return;
+  }
+  throw new Error('The Vite dev server did not start within 90 seconds.');
+}
+
+function freePort() {
+  return new Promise((done, fail) => {
+    const server = createServer();
+    server.once('error', fail);
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address();
+      server.close(() => done(port));
+    });
+  });
+}
+
+/** The smallest DevTools client that does the job: numbered calls, and events by name. */
+class DevTools {
+  constructor(url) {
+    this.socket = new WebSocket(url);
+    this.next = 1;
+    this.waiting = new Map();
+    this.listeners = new Map();
+    this.socket.addEventListener('message', (event) => {
+      const message = JSON.parse(typeof event.data === 'string' ? event.data : Buffer.from(event.data).toString('utf8'));
+      if (message.id && this.waiting.has(message.id)) {
+        const { done, fail } = this.waiting.get(message.id);
+        this.waiting.delete(message.id);
+        if (message.error) fail(new Error(`${message.error.message} ${message.error.data ?? ''}`));
+        else done(message.result);
+      } else if (message.method) {
+        for (const listener of this.listeners.get(message.method) ?? []) listener(message.params);
+      }
+    });
+    const failAll = (why) => {
+      for (const { fail } of this.waiting.values()) fail(new Error(why));
+      this.waiting.clear();
+    };
+    this.socket.addEventListener('close', () => failAll('Chrome closed the connection.'));
+    this.socket.addEventListener('error', () => failAll('The connection to Chrome failed.'));
+    this.opened = new Promise((done, fail) => {
+      this.socket.addEventListener('open', done, { once: true });
+      this.socket.addEventListener('error', fail, { once: true });
+    });
+  }
+
+  send(method, params = {}, timeoutMs = 600000) {
+    const id = this.next;
+    this.next += 1;
+    return new Promise((done, fail) => {
+      const timer = setTimeout(() => {
+        this.waiting.delete(id);
+        fail(new Error(`${method} took longer than ${timeoutMs / 1000}s`));
+      }, timeoutMs);
+      this.waiting.set(id, {
+        done: (value) => {
+          clearTimeout(timer);
+          done(value);
+        },
+        fail: (error) => {
+          clearTimeout(timer);
+          fail(error);
+        },
+      });
+      this.socket.send(JSON.stringify({ id, method, params }));
+    });
+  }
+
+  on(method, listener) {
+    if (!this.listeners.has(method)) this.listeners.set(method, []);
+    this.listeners.get(method).push(listener);
+  }
+
+  close() {
+    try {
+      this.socket.close();
+    } catch {
+      // Already gone.
+    }
+  }
+}
 
 async function render() {
-  const { chromium } = need('playwright-core');
+  await ensureDevServer();
   mkdirSync(CACHE, { recursive: true });
-  const browser = await chromium.launch({
-    channel: 'chrome',
-    headless: true,
-    // Works without a GPU, and a software renderer has no trouble with one still picture.
-    args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist', '--mute-audio'],
+  mkdirSync(PROFILE, { recursive: true });
+  const port = await freePort();
+  const chrome = spawn(
+    CHROME,
+    [
+      '--headless=new',
+      `--remote-debugging-port=${port}`,
+      `--user-data-dir=${PROFILE}`,
+      // Works without a GPU, and a software renderer has no trouble with a few still pictures.
+      '--use-angle=swiftshader',
+      '--enable-unsafe-swiftshader',
+      '--ignore-gpu-blocklist',
+      '--mute-audio',
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--disable-background-timer-throttling',
+      '--disable-renderer-backgrounding',
+      '--window-size=640,480',
+      'about:blank',
+    ],
+    { stdio: ['ignore', 'ignore', 'pipe'] },
+  );
+  let chromeLog = '';
+  chrome.stderr.on('data', (chunk) => {
+    chromeLog = (chromeLog + chunk).slice(-4000);
   });
-  const page = await (await browser.newContext({ viewport: { width: 640, height: 480 } })).newPage();
-  page.on('pageerror', (error) => console.log('page error:', String(error).slice(0, 300)));
-  // The dev server reloads the page whenever a source file is saved, which kills a render halfway.
-  // A socket that never connects keeps its hot reload quiet; the map lab needs no network of its own.
-  await page.addInitScript(() => {
-    window.WebSocket = class {
-      addEventListener() {}
-      removeEventListener() {}
-      send() {}
-      close() {}
+  let devtools = null;
+  try {
+    let target = null;
+    for (let tries = 0; tries < 60 && !target; tries += 1) {
+      await sleep(500);
+      if (chrome.exitCode !== null) throw new Error(`Chrome quit at once:\n${chromeLog}`);
+      try {
+        const list = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+        target = list.find((entry) => entry.type === 'page' && entry.webSocketDebuggerUrl) ?? null;
+      } catch {
+        // Not listening yet.
+      }
+    }
+    if (!target) throw new Error('Chrome never opened its DevTools port.');
+    devtools = new DevTools(target.webSocketDebuggerUrl);
+    await devtools.opened;
+    devtools.on('Runtime.exceptionThrown', ({ exceptionDetails }) => console.log('page error:', String(exceptionDetails.exception?.description ?? exceptionDetails.text).slice(0, 300)));
+    devtools.on('Runtime.consoleAPICalled', ({ type, args }) => {
+      if (type === 'error') console.log('page console:', args.map((arg) => arg.value ?? arg.description ?? '').join(' ').slice(0, 300));
+    });
+    await devtools.send('Runtime.enable');
+    await devtools.send('Page.enable');
+    // The dev server reloads the page whenever a source file is saved, which kills a render halfway.
+    // A socket that never connects keeps its hot reload quiet; the map lab needs no network of its own.
+    await devtools.send('Page.addScriptToEvaluateOnNewDocument', {
+      source: 'window.WebSocket = class { addEventListener() {} removeEventListener() {} send() {} close() {} };',
+    });
+    await devtools.send('Page.navigate', { url: `${LAB}?manual=1&phase=0.5` });
+
+    const evaluate = async (expression) => {
+      const { result, exceptionDetails } = await devtools.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+      if (exceptionDetails) throw new Error(String(exceptionDetails.exception?.description ?? exceptionDetails.text));
+      return result.value;
     };
-  });
-  await page.goto(`${LAB}?manual=1&phase=0.5`, { timeout: 60000 });
-  await page.waitForFunction(() => window.lab);
-  await page.evaluate(() => window.lab.ready);
-  await page.waitForTimeout(1500);
+    let labUp = false;
+    for (let tries = 0; tries < 180 && !labUp; tries += 1) {
+      await sleep(500);
+      labUp = await evaluate('!!window.lab').catch(() => false);
+    }
+    if (!labUp) throw new Error('The map lab page never finished loading.');
+    await evaluate('window.lab.ready.then(() => true)');
+    await sleep(1500);
 
-  const pass = async (name, options) => {
-    const started = Date.now();
-    const png = await page.evaluate((o) => window.lab.bakeTopDown(o), { sun: RENDER_SUN, ...options });
-    writeFileSync(join(CACHE, `${name}.png`), Buffer.from(png, 'base64'));
-    console.log(`rendered ${name} in ${((Date.now() - started) / 1000).toFixed(1)}s`);
-  };
-  // The small masks go first: after the two huge renders the software GL context can come back
-  // empty, which left every mask blank and every grace reporting "no bonfire found".
-  await pass('props', { width: W, height: H, propsOnly: true });
-  await pass('built', { width: W, height: H, propsOnly: true, match: KINDS.built });
-  await pass('bonfire', { width: W, height: H, propsOnly: true, match: KINDS.bonfire });
-  await pass('lit', RENDER);
-  await pass('plain', { ...RENDER, shadows: false });
-
-  writeFileSync(join(CACHE, 'data.json'), JSON.stringify(await page.evaluate(() => window.lab.mapData())));
-  await browser.close();
+    const pass = async (name, options) => {
+      const started = Date.now();
+      const png = await evaluate(`window.lab.bakeTopDown(${JSON.stringify({ sun: RENDER_SUN, ...options })})`);
+      if (typeof png !== 'string' || png.length < 100) throw new Error(`The ${name} render came back empty.`);
+      writeFileSync(join(CACHE, `${name}.png`), Buffer.from(png, 'base64'));
+      console.log(`rendered ${name} in ${((Date.now() - started) / 1000).toFixed(1)}s`);
+    };
+    // The small masks go first: after the huge renders the software GL context can come back empty,
+    // which left every mask blank and every grace reporting "no bonfire found".
+    await pass('props', { width: W, height: H, propsOnly: true });
+    await pass('built', { width: W, height: H, propsOnly: true, match: KINDS.built });
+    await pass('bonfire', { width: W, height: H, propsOnly: true, match: KINDS.bonfire });
+    await pass('lit', RENDER);
+    await pass('plain', { ...RENDER, shadows: false });
+    writeFileSync(join(CACHE, 'data.json'), JSON.stringify(await evaluate('window.lab.mapData()')));
+  } finally {
+    devtools?.close();
+    chrome.kill('SIGTERM');
+    await sleep(300);
+    if (chrome.exitCode === null) chrome.kill('SIGKILL');
+  }
 }
 
 /* ---------- Small tools on float images ---------- */
@@ -282,62 +459,7 @@ function ramp(stops, t, out) {
   out[2] = (b0 + (b1 - b0) * f) / 255;
 }
 
-/* ---------- The invented land ---------- */
-
-/** The painted mountains around the sheet, so a wide window shows land rather than empty sides. Only the land outside MAP.bounds is ever seen. */
-const SURROUND = { minX: -480, maxX: 480, minZ: -420, maxZ: 340, pixelsPerMeter: 2 };
-/** Contours every this many meters, an index line every fifth. */
-const CONTOUR = 4;
-/** How hard water cuts. Higher digs deeper, branchier valleys. */
-const EROSION = 0.07;
-
-/**
- * Meters of height at one point. The game's ground is flat where you can walk, so this only has to agree
- * with what stands there: level at the castle, the shrine and the hamlet, a valley along the road, rolling
- * hills under the trees, and ranges closing in along the edges, with passes cut through them.
- */
-function landHeight(x, z, bounds, road, gameHills = [], arena = null) {
-  const { minX, maxX, minZ, maxZ } = bounds;
-  const wobble = (fbm(x * 0.016 + 5, z * 0.016 - 3, 3) - 0.44) * 50;
-  // Foothills wander well out from the land's straight borders, or the foot of a range is one long ruled line with a corner in it.
-  const wander = (fbm(x * 0.006 - 21, z * 0.006 + 2, 2) - 0.37) * 110;
-  // Noise stretched along the range, so that it reads as long ridges: east to west in the north, north to south down the sides.
-  const northness = smooth(-60, -130, z + wobble * 0.4);
-  const crags = mix(ridged(x * 0.017 + 40, z * 0.0095 - 17), ridged(x * 0.0095, z * 0.017), northness);
-  const band = smooth(-110, -180, z);
-  const passes = 1 - 0.55 * Math.exp(-((x / 46) ** 2)) - band * (0.5 * Math.exp(-(((x + 158) / 24) ** 2)) + 0.46 * Math.exp(-(((x - 142) / 22) ** 2)));
-
-  const toSide = Math.min(x - minX, maxX - x) + wobble * 1.5 + wander;
-  const toSouth = maxZ - z + wobble * 0.5;
-  const edge = Math.max(smooth(52, 0, toSide), 0.5 * smooth(28, 0, toSouth));
-  const rim = edge * 16 + edge ** 1.4 * crags * 72;
-  const north = smooth(-198, -282, z + wobble * 0.6) * 18 + smooth(-194, -238, z + wobble * 0.9) * crags * 96 * passes;
-  // Open to the south a while past the sheet, so that a tall window shows the meadow running on before the hills start.
-  const outside = Math.min(rectDistance(x, z, -240, 240, -92, 262), rectDistance(x, z, -94, 94, -292, -92));
-  const corners = (smooth(-4, 90, outside + wobble * 0.7 - wander * 0.8) * 22 + smooth(-2, 46, outside + wobble * 0.7 - wander * 0.8) * crags * 104) * passes;
-  const mountains = Math.max(rim, north, corners);
-
-  const inForest = 1 - smooth(0, 24, rectDistance(x, z, 60, 240, -92, 112));
-  const inGraveyard = 1 - smooth(0, 24, rectDistance(x, z, -240, -60, -92, 112));
-  const roadDistance = distanceTo(road, x, z);
-  const amplitude = 2.3 + 5 * inForest + 3.4 * inGraveyard;
-  const hills = (fbm(x * 0.012 + 9, z * 0.012 + 2) - 0.47) * 2.4 * amplitude + (fbm(x * 0.038, z * 0.038 + 7, 3) - 0.44) * 0.7 * amplitude;
-  const valley = -3.6 * Math.exp(-((roadDistance / 42) ** 2));
-  // The land climbs slowly from the shrine in the south to the citadel in the north.
-  let height = ((maxZ - z) / (maxZ - minZ)) * 9 + valley + hills * smooth(5, 52, roadDistance) + mountains;
-
-  // Flat places, set at heights between contour lines so that no line runs through them.
-  const flatten = (amount, level) => {
-    height = mix(height, level, amount);
-  };
-  flatten(1 - smooth(4, 34, rectDistance(x, z, -90, 90, -190, -100) + wobble * 0.3), 6);
-  flatten(1 - smooth(14, 44, Math.hypot(x, z - 178) + wobble * 0.2), 2);
-  flatten(1 - smooth(6, 30, rectDistance(x, z, -54, 54, 38, 106) + wobble * 0.16), 2);
-  flatten(1 - smooth(10, 30, Math.hypot(x - 150, z - 10) + wobble * 0.16), 6);
-  flatten(1 - smooth(6, 22, Math.hypot(x - 180, z + 30) + wobble * 0.14), 6);
-  if (arena) flatten(1 - smooth(26, 44, Math.hypot(x - arena.x, z - arena.z) + wobble * 0.2), 2);
-  return height + hillsAt(x, z, gameHills);
-}
+/* ---------- Carving the land ---------- */
 
 /** The game's own hills (MAP.hills), the same shape world.ts draws, standing on the invented land. */
 function hillsAt(x, z, hills) {
@@ -370,7 +492,7 @@ function hillSurface(index, height, steep, u, v) {
  * smooth worms. Letting rain find its way downhill and cut channels (a simple stream-power model) gives the
  * branching valleys and sharp spurs of a real range. Only high ground is carved, so the flat places stay flat.
  */
-function erodedField(bounds, road, hills, arena) {
+function erodedField() {
   const step = 2;
   const { minX, maxX, minZ, maxZ } = SURROUND;
   const columns = (maxX - minX) / step;
@@ -381,13 +503,13 @@ function erodedField(bounds, road, hills, arena) {
     for (let column = 0; column < columns; column += 1) {
       const x = minX + (column + 0.5) * step;
       const z = minZ + (row + 0.5) * step;
-      const height = landHeight(x, z, bounds, road, hills, arena);
+      const height = landHeight(x, z);
       // Rough ground gives the water something to choose between. On smooth ground it just runs in parallel.
-      start[row * columns + column] = height + smooth(10, 26, height) * (fbm(x * 0.07 + 13, z * 0.07 - 29, 5) - 0.48) * 22;
+      start[row * columns + column] = height + smooth(CARVE_FROM, CARVE_TO, height) * (fbm(x * 0.07 + 13, z * 0.07 - 29, 5) - 0.48) * 22;
     }
   }
   const field = start.slice();
-  const carve = start.map((value) => smooth(9, 22, value));
+  const carve = start.map((value) => smooth(CARVE_FROM, CARVE_TO, value));
   const order = new Int32Array(count);
   const receiver = new Int32Array(count);
   const seen = new Uint8Array(count);
@@ -531,7 +653,7 @@ function buildRelief(grid) {
     for (let x = 0; x < w; x += 1) {
       const at = y * w + x;
       const wx = area.minX + ((x + 0.5) / ppm);
-      mountain[at] = smooth(9, 26, soft[at] + (noise(wx * 0.09, wz * 0.09) - 0.5) * 12);
+      mountain[at] = smooth(ROCK_FROM, ROCK_TO, soft[at] + (noise(wx * 0.09, wz * 0.09) - 0.5) * 12);
       surface[at] = mix(contourBase[at], soft[at], mountain[at]);
       // Fine broken rock, for the light only. The carved heights are too coarse to hold up when zoomed in.
       soft[at] += (fbm(wx * 0.21 + 3, wz * 0.21 + 91, 4) - 0.47) * 4.5 * mountain[at];
@@ -615,7 +737,7 @@ function traceContours(grid, relief) {
     }
   }
   for (let level = CONTOUR; level < top; level += CONTOUR) {
-    const lowland = level < 16;
+    const lowland = level < LOWLAND;
     if (lowland && level % (CONTOUR * 2) !== 0) continue;
     const isIndex = level % (CONTOUR * 5) === 0;
     const links = new Map();
@@ -678,7 +800,7 @@ function traceContours(grid, relief) {
       let length = 0;
       for (let p = 1; p < points.length; p += 1) length += Math.hypot(points[p][0] - points[p - 1][0], points[p][1] - points[p - 1][1]);
       length /= ppm;
-      if ((closed && length < 40) || (lowland && length < 110) || length < 12) continue;
+      if ((closed && length < 40) || (lowland && length < 60) || length < 12) continue;
       for (let pass = 0; pass < 3; pass += 1) {
         points = points.map((point, p) => {
           const before = points[closed ? (p - 1 + points.length - 1) % (points.length - 1) : Math.max(0, p - 1)];
@@ -700,6 +822,134 @@ function traceContours(grid, relief) {
   return { thin, index };
 }
 
+/* ---------- The invented land ---------- */
+
+/** The painted hills around the sheet, so a wide window shows land rather than empty sides. Must match SURROUND_AREA in WorldMap.tsx. */
+const SURROUND = { minX: -200, maxX: 200, minZ: -280, maxZ: 230, pixelsPerMeter: 3 };
+/** Contours every this many meters, an index line every fifth. */
+const CONTOUR = 3;
+/** Below this, only every second contour, and only long ones: the valley's little rolls are invented. */
+const LOWLAND = 12;
+/** How hard water cuts. Higher digs deeper, branchier valleys. */
+const EROSION = 0.07;
+/** Water only carves ground this high, so the valley floor and its flats stay put. */
+const CARVE_FROM = 16;
+const CARVE_TO = 34;
+/** Ground this high turns to bare rock, with hachures down its faces: the far crests, never the woods you walk. */
+const ROCK_FROM = 34;
+const ROCK_TO = 56;
+
+/**
+ * Where players can walk: the woods edge chain, closed by the arena wall's arc round the north. Inside it is the
+ * valley floor; outside, the land climbs into the hills.
+ */
+const VALLEY = (() => {
+  const points = [];
+  const edge = LAYOUT.WOODS_EDGE;
+  for (let i = 0; i + 1 < edge.length; i += 2) points.push([edge[i], edge[i + 1]]);
+  const { x: cx, z: cz, wallRadius } = LAYOUT.ARENA;
+  const last = points[points.length - 1];
+  const first = points[0];
+  const from = Math.atan2(last[1] - cz, last[0] - cx);
+  let to = Math.atan2(first[1] - cz, first[0] - cx);
+  // Round the far side of the arena, away from the gate.
+  const gate = Math.atan2(LAYOUT.FOG_GATE.z - cz, LAYOUT.FOG_GATE.x - cx);
+  while (to <= from) to += Math.PI * 2;
+  const mid = (from + to) / 2;
+  const across = Math.abs(Math.atan2(Math.sin(mid - gate), Math.cos(mid - gate))) < Math.PI / 2;
+  if (across) to -= Math.PI * 2;
+  const steps = 64;
+  for (let i = 1; i < steps; i += 1) {
+    const angle = from + ((to - from) * i) / steps;
+    points.push([cx + Math.cos(angle) * wallRadius, cz + Math.sin(angle) * wallRadius]);
+  }
+  return points;
+})();
+const VALLEY_EDGES = VALLEY.map(([ax, az], i) => {
+  const [bx, bz] = VALLEY[(i + 1) % VALLEY.length];
+  return [ax, az, bx - ax, bz - az];
+});
+
+function insideValley(x, z) {
+  let inside = false;
+  for (let i = 0, j = VALLEY.length - 1; i < VALLEY.length; j = i, i += 1) {
+    const [xi, zi] = VALLEY[i];
+    const [xj, zj] = VALLEY[j];
+    if (zi > z !== zj > z && x < ((xj - xi) * (z - zi)) / (zj - zi) + xi) inside = !inside;
+  }
+  return inside;
+}
+
+/** Meters from the valley's edge: negative inside, positive out in the hills. */
+function valleyDistanceExact(x, z) {
+  const distance = distanceTo(VALLEY_EDGES, x, z);
+  return insideValley(x, z) ? -distance : distance;
+}
+
+/** The same on a 1 m grid over the whole surround, read back smoothly. Painting asks millions of times. */
+const VALLEY_FIELD = (() => {
+  const columns = SURROUND.maxX - SURROUND.minX + 1;
+  const rows = SURROUND.maxZ - SURROUND.minZ + 1;
+  const field = new Float32Array(columns * rows);
+  for (let row = 0; row < rows; row += 1) for (let column = 0; column < columns; column += 1) field[row * columns + column] = valleyDistanceExact(SURROUND.minX + column, SURROUND.minZ + row);
+  return { field, columns, rows };
+})();
+function valleyDistance(x, z) {
+  const { field, columns, rows } = VALLEY_FIELD;
+  const u = Math.min(columns - 1.001, Math.max(0, x - SURROUND.minX));
+  const v = Math.min(rows - 1.001, Math.max(0, z - SURROUND.minZ));
+  const iu = Math.floor(u);
+  const iv = Math.floor(v);
+  const a = field[iv * columns + iu];
+  const b = field[iv * columns + iu + 1];
+  const c = field[(iv + 1) * columns + iu];
+  const d = field[(iv + 1) * columns + iu + 1];
+  return mix(mix(a, b, u - iu), mix(c, d, u - iu), v - iv);
+}
+
+const ROAD_LINE = toLine(LAYOUT.ROAD);
+const TRAIL_LINES = LAYOUT.TRAILS.map((trail) => toLine(trail));
+const ARENA = LAYOUT.ARENA;
+const GATE = LAYOUT.FOG_GATE;
+const arenaDistance = (x, z) => Math.hypot(x - ARENA.x, z - ARENA.z);
+/** The valley climbs gently from the spawn in the south to the arena in the north. */
+const tiltAt = (z) => ((MAX_Z - z) / (MAX_Z - MIN_Z)) * 6;
+/** Flat places sit halfway between contour lines, so that no line runs through them. */
+const levelBetween = (height, extra = 0) => (Math.floor(height / CONTOUR) + 0.5 + extra) * CONTOUR;
+const ARENA_LEVEL = levelBetween(tiltAt(ARENA.z), 1);
+
+/**
+ * Meters of height at one point. The game's ground is flat where you can walk, so this only has to agree with
+ * what stands there: a gently rolling valley floor inside the woods edge, the road a shallow cut, the clearings
+ * level, the arena a raised stone floor, and outside the edge wooded hills that climb into far crests.
+ */
+function landHeight(x, z) {
+  const d = valleyDistance(x, z);
+  const wobble = (fbm(x * 0.025 + 5, z * 0.025 - 3, 3) - 0.44) * 18 + (fbm(x * 0.08, z * 0.08 + 7, 2) - 0.37) * 5;
+  // How far up into the hills: the foot of the slope wanders a few meters either side of the real edge.
+  const out = Math.max(0, d + wobble * smooth(-12, 8, d));
+  let height = tiltAt(z) + (fbm(x * 0.045 + 9, z * 0.045 + 2, 3) - 0.46) * 2.4;
+  const rolling = (fbm(x * 0.018 + 31, z * 0.018 - 11, 4) - 0.45) * 26;
+  const crests = mix(ridged(x * 0.011 + 40, z * 0.016 - 17), ridged(x * 0.016, z * 0.011 + 5), smooth(-60, 60, Math.abs(x) - Math.abs(z - 0)));
+  height += out * 0.3 + smooth(0, 50, out) * rolling + smooth(40, 150, out) * crests * 64;
+
+  const flatten = (amount, level) => {
+    height = mix(height, level, Math.min(1, Math.max(0, amount)));
+  };
+  // The road is a shallow cut through the woods, and the trails fainter ones.
+  if (d < 0) {
+    height -= 0.9 * Math.exp(-((distanceTo(ROAD_LINE, x, z) / 5) ** 2)) * smooth(0, -6, d);
+    for (const clearing of LAYOUT.CLEARINGS) flatten(1 - smooth(clearing.radius * 0.7, clearing.radius + 8, Math.hypot(x - clearing.x, z - clearing.z) + wobble * 0.15), levelBetween(tiltAt(clearing.z)));
+  }
+  // The arena: a raised stone floor, its wall's ring a little higher still, and a ramp down through the gate.
+  const fromArena = arenaDistance(x, z);
+  flatten(1 - smooth(ARENA.wallRadius - 2, ARENA.wallRadius + 7, fromArena + wobble * 0.08), ARENA_LEVEL);
+  height += 1.4 * Math.exp(-(((fromArena - ARENA.wallRadius - 1.5) / 2.2) ** 2));
+  const ramp = Math.exp(-((Math.abs((x - GATE.x) * GATE.nz - (z - GATE.z) * GATE.nx) / 7) ** 2)) * smooth(18, 0, Math.abs((x - GATE.x) * GATE.nx + (z - GATE.z) * GATE.nz));
+  flatten(ramp * 0.9, mix(levelBetween(tiltAt(-82)), ARENA_LEVEL, smooth(10, -6, (x - GATE.x) * GATE.nx + (z - GATE.z) * GATE.nz)));
+  return height + hillsAt(x, z, MAP.hills ?? []);
+}
+
 /* ---------- Painting ---------- */
 
 const LAND_RAMP = [[0, 20, 13, 8], [0.22, 52, 38, 24], [0.48, 112, 88, 58], [0.72, 170, 142, 96], [1, 226, 205, 158]];
@@ -707,212 +957,276 @@ const ROCK_RAMP = [[0, 48, 35, 24], [0.3, 92, 73, 52], [0.62, 136, 113, 82], [1,
 const INK = [34 / 255, 23 / 255, 13 / 255];
 /** Contour ink, a warm umber, so that lines sit in the paint rather than on it. */
 const UMBER = [0x3a / 255, 0x2a / 255, 0x18 / 255];
-/** What the ground is made of in each region. Unbounded sides run on past the map, so the sheet's edges can't show a gap. */
-const BIOMES = [
-  { minX: -900, maxX: 900, minZ: 155, maxZ: 900, color: [180, 149, 100] },
-  { minX: -900, maxX: 900, minZ: 112, maxZ: 155, color: [176, 145, 96] },
-  { minX: -60, maxX: 60, minZ: 30, maxZ: 112, color: [156, 128, 88] },
-  { minX: -60, maxX: 60, minZ: -92, maxZ: 30, color: [142, 121, 88] },
-  { minX: 60, maxX: 900, minZ: -92, maxZ: 112, color: [84, 74, 44], forest: true },
-  { minX: -900, maxX: -60, minZ: -92, maxZ: 112, color: [108, 91, 68] },
-  { minX: -94, maxX: 94, minZ: -192, maxZ: -92, color: [146, 124, 90] },
-  { minX: -94, maxX: 94, minZ: -900, maxZ: -192, color: [92, 78, 62] },
-];
-/** Land with no region of its own, behind the mountains. */
-const BARE = [86, 72, 56];
+/** The ground in each zone, by name, north of where the previous one ends. Old paper's browns, not real greens. */
+const ZONE_COLORS = {
+  "Wanderer's Hearth": [168, 140, 96],
+  'Whispering Woods': [124, 106, 72],
+  Mistgate: [150, 131, 100],
+  "Hartlof's Arena": [160, 142, 110],
+};
+/** The deep woods outside the edge, and the flagstones of the arena floor. */
+const DEEP_WOODS = [82, 70, 46];
+const ARENA_FLOOR = [176, 158, 124];
+const CLEARING = [158, 133, 92];
 
 /**
- * The ground's color. Regions are straight boxes in the game's data, so the point is pushed around by noise
- * first and neighbours blend across about 30 m, which turns their ruler lines into a natural wandering edge.
+ * The ground's color, and how much of a forest it is. Zones are straight bands in the game's data, so the
+ * point is pushed around by noise first and neighbours blend across about 20 m.
  */
 function groundAt(wx, wz, out) {
-  const px = wx + (fbm(wx * 0.017 + 3, wz * 0.017 + 8, 3) - 0.44) * 92 + (fbm(wx * 0.07, wz * 0.07 + 31, 2) - 0.37) * 18;
-  const pz = wz + (fbm(wx * 0.017 + 19, wz * 0.017 - 6, 3) - 0.44) * 92 + (fbm(wx * 0.07 + 47, wz * 0.07, 2) - 0.37) * 18;
+  const pz = wz + (fbm(wx * 0.03 + 3, wz * 0.03 + 8, 3) - 0.44) * 26;
   let total = 0;
   let r = 0;
   let g = 0;
   let b = 0;
-  let forest = 0;
-  for (const biome of BIOMES) {
-    const weight = smooth(-15, 15, Math.min(px - biome.minX, biome.maxX - px, pz - biome.minZ, biome.maxZ - pz));
-    if (weight <= 0) continue;
+  for (const zone of MAP.zones) {
+    const color = ZONE_COLORS[zone.name] ?? ZONE_COLORS['Whispering Woods'];
+    const weight = smooth(-10, 10, Math.min(pz - zone.minZ, zone.maxZ - pz)) + 1e-4;
     total += weight;
-    r += biome.color[0] * weight;
-    g += biome.color[1] * weight;
-    b += biome.color[2] * weight;
-    if (biome.forest) forest += weight;
+    r += color[0] * weight;
+    g += color[1] * weight;
+    b += color[2] * weight;
   }
-  const bare = Math.max(0, 1 - total);
-  const sum = total + bare;
+  r /= total;
+  g /= total;
+  b /= total;
+  // Open ground in the clearings and along the road.
+  let open = 0;
+  for (const clearing of LAYOUT.CLEARINGS) open = Math.max(open, 1 - smooth(clearing.radius * 0.6, clearing.radius + 4, Math.hypot(wx - clearing.x, wz - clearing.z)));
+  r = mix(r, CLEARING[0], open * 0.55);
+  g = mix(g, CLEARING[1], open * 0.55);
+  b = mix(b, CLEARING[2], open * 0.55);
+  // The arena's paved floor, worn in rings round the middle.
+  const fromArena = arenaDistance(wx, wz);
+  const paved = 1 - smooth(ARENA.wallRadius - 1.5, ARENA.wallRadius + 0.5, fromArena);
+  if (paved > 0) {
+    const angle = Math.atan2(wz - ARENA.z, wx - ARENA.x);
+    const ring = Math.floor(fromArena / 2.6);
+    const slab = hash(ring * 7 + 3, Math.floor((angle / (Math.PI * 2)) * Math.max(6, ring * 6.5)) + ring * 31) - 0.5;
+    const seam = smooth(0.12, 0.0, Math.abs((fromArena / 2.6) % 1 - 0.5) - 0.38) * 0.1;
+    const shade = 1 + slab * 0.1 - seam - (1 - smooth(0.3, 1.2, Math.abs(fromArena - ARENA.leash))) * 0.06;
+    r = mix(r, ARENA_FLOOR[0] * shade, paved);
+    g = mix(g, ARENA_FLOOR[1] * shade, paved);
+    b = mix(b, ARENA_FLOOR[2] * shade, paved);
+  }
+  // Out past the woods edge: deep forest floor.
+  const forest = smooth(-6, 10, valleyDistance(wx, wz) + (fbm(wx * 0.06, wz * 0.06 + 3, 2) - 0.37) * 10) * smooth(ARENA.wallRadius + 1, ARENA.wallRadius + 6, fromArena);
+  r = mix(r, DEEP_WOODS[0], forest);
+  g = mix(g, DEEP_WOODS[1], forest);
+  b = mix(b, DEEP_WOODS[2], forest);
   // Slow patches of light and dark, then a finer mottle, as thin paint settles on rough paper.
-  const patches = 1 + (fbm(wx * 0.021 + 71, wz * 0.021 - 13, 4) - 0.47) * 0.5 + (fbm(wx * 0.11, wz * 0.11 + 5, 3) - 0.44) * 0.2;
-  const warmth = (fbm(wx * 0.03 - 9, wz * 0.03 + 41, 2) - 0.37) * 0.12;
-  out[0] = (((r + BARE[0] * bare) / sum) / 255) * patches * (1 + warmth);
-  out[1] = (((g + BARE[1] * bare) / sum) / 255) * patches;
-  out[2] = (((b + BARE[2] * bare) / sum) / 255) * patches * (1 - warmth);
-  return forest / sum;
+  const patches = 1 + (fbm(wx * 0.035 + 71, wz * 0.035 - 13, 4) - 0.47) * 0.45 + (fbm(wx * 0.16, wz * 0.16 + 5, 3) - 0.44) * 0.2;
+  const warmth = (fbm(wx * 0.05 - 9, wz * 0.05 + 41, 2) - 0.37) * 0.12;
+  out[0] = (r / 255) * patches * (1 + warmth);
+  out[1] = (g / 255) * patches;
+  out[2] = (b / 255) * patches * (1 - warmth);
+  return forest;
 }
 
 function rockAt(wx, wz, height, out) {
   ramp(ROCK_RAMP, 0.38 + (height / 130) * 0.3 + (fbm(wx * 0.09, wz * 0.09, 3) - 0.44) * 0.2, out);
 }
 
-function stamp(image, cx, cy, radius, strength, keepHighest) {
+function stampInto(image, width, height, cx, cy, radius, strength, keepHighest) {
   const reach = Math.ceil(radius);
-  for (let y = Math.max(0, Math.floor(cy) - reach); y <= Math.min(H - 1, Math.ceil(cy) + reach); y += 1) {
-    for (let x = Math.max(0, Math.floor(cx) - reach); x <= Math.min(W - 1, Math.ceil(cx) + reach); x += 1) {
+  for (let y = Math.max(0, Math.floor(cy) - reach); y <= Math.min(height - 1, Math.ceil(cy) + reach); y += 1) {
+    for (let x = Math.max(0, Math.floor(cx) - reach); x <= Math.min(width - 1, Math.ceil(cx) + reach); x += 1) {
       const value = (1 - smooth(radius * 0.25, radius, Math.hypot(x - cx, y - cy))) * strength;
-      image[y * W + x] = keepHighest ? Math.max(image[y * W + x], value) : image[y * W + x] + value;
+      image[y * width + x] = keepHighest ? Math.max(image[y * width + x], value) : image[y * width + x] + value;
     }
   }
 }
+const stamp = (image, cx, cy, radius, strength, keepHighest) => stampInto(image, W, H, cx, cy, radius, strength, keepHighest);
 
-async function paint() {
-  const data = JSON.parse(readFileSync(join(CACHE, 'data.json'), 'utf8'));
-  const { minX, maxX, minZ, maxZ } = data.bounds;
-  const worldX = (x) => minX + ((x + 0.5) / W) * (maxX - minX);
-  const worldZ = (y) => minZ + ((y + 0.5) / H) * (maxZ - minZ);
-  const pixelsPerMeter = W / (maxX - minX);
-  const toPixelX = (wx) => ((wx - minX) / (maxX - minX)) * W;
-  const toPixelY = (wz) => ((wz - minZ) / (maxZ - minZ)) * H;
-  console.log('reading renders');
-  const lit = await readColor('lit');
-  const plain = await readColor('plain');
-  const props = await readAlpha('props');
-  const built = await readAlpha('built');
-  reportAlignment(await readAlpha('bonfire'), data);
+/** Every tree in the map data, as world points and sizes. */
+function realTrees() {
+  const trees = [];
+  for (const batch of MAP.props) {
+    if (!batch.node.startsWith('tree_')) continue;
+    for (let i = 0; i + 3 < batch.items.length; i += 4) trees.push({ wx: batch.items[i], wz: batch.items[i + 1], scale: batch.items[i + 3], real: true });
+  }
+  return trees;
+}
+
+/** Whether the tree scatter keeps out of this spot: the road, the trails, the clearings and the arena. */
+function keptOpen(x, z) {
+  if (arenaDistance(x, z) < ARENA.wallRadius + 3) return true;
+  if (distanceTo(ROAD_LINE, x, z) < LAYOUT.ROAD_CLEAR) return true;
+  for (const trail of TRAIL_LINES) if (distanceTo(trail, x, z) < LAYOUT.TRAIL_CLEAR) return true;
+  for (const clearing of LAYOUT.CLEARINGS) if (Math.hypot(x - clearing.x, z - clearing.z) < clearing.radius) return true;
+  for (const piece of LAYOUT.STRUCTURES) if (Math.hypot(x - piece.x, z - piece.z) < 3 * piece.scale) return true;
+  return false;
+}
+
+/**
+ * Trees painted where the map data has none: always out past the woods edge, where the game's own trees thin
+ * out, and inside it too if the map has no trees at all yet (an early, bare map). Each lands on a jittered grid
+ * cell that no real tree is near.
+ */
+function paintedTrees(area, spacing, real) {
+  const cell = 3;
+  const taken = new Set(real.map(({ wx, wz }) => `${Math.floor(wx / cell)},${Math.floor(wz / cell)}`));
+  const near = (x, z) => {
+    const cx = Math.floor(x / cell);
+    const cz = Math.floor(z / cell);
+    for (let dz = -1; dz <= 1; dz += 1) for (let dx = -1; dx <= 1; dx += 1) if (taken.has(`${cx + dx},${cz + dz}`)) return true;
+    return false;
+  };
+  const fillInside = real.length === 0;
+  const trees = [];
+  for (let gx = area.minX; gx < area.maxX; gx += spacing) {
+    for (let gz = area.minZ; gz < area.maxZ; gz += spacing) {
+      const x = gx + hash(gx * 3 + 1, gz * 7) * spacing;
+      const z = gz + hash(gz * 5 + 2, gx * 11) * spacing;
+      const d = valleyDistance(x, z);
+      if (d < 0.5 && !(fillInside && !keptOpen(x, z))) continue;
+      if (near(x, z)) continue;
+      // A few gaps, so the canopy breathes.
+      if (hash(x * 13, z * 17) < 0.08 + smooth(0.6, 0.85, fbm(x * 0.04 + 77, z * 0.04, 2)) * 0.5) continue;
+      trees.push({ wx: x, wz: z, scale: 0.85 + hash(gx, gz + 9) * 0.45, real: false });
+    }
+  }
+  return trees;
+}
+
+/** Stone the map should always show: the arena's wall ring, from the colliders, whatever the render managed. */
+function wallMask(includeAll) {
+  const mask = new Float32Array(W * H);
+  const real = realTrees();
+  const treeAt = (x, z) => real.some((tree) => Math.abs(tree.wx - x) < 0.6 && Math.abs(tree.wz - z) < 0.6);
+  const edge = toLine(LAYOUT.WOODS_EDGE);
+  for (const collider of MAP.colliders) {
+    if (collider.t === 'r') {
+      // The woods edge is solid in the game but hidden in trees: it isn't a wall to draw.
+      if (distanceTo(edge, collider.x, collider.z) < 0.6) continue;
+      const onRing = Math.abs(arenaDistance(collider.x, collider.z) - ARENA.wallRadius) < 3;
+      if (!onRing && !includeAll) continue;
+      const reach = Math.hypot(collider.hw, collider.hd) + 0.5;
+      const x0 = Math.max(0, Math.floor((collider.x - reach - MIN_X) * PPM));
+      const x1 = Math.min(W - 1, Math.ceil((collider.x + reach - MIN_X) * PPM));
+      const y0 = Math.max(0, Math.floor((collider.z - reach - MIN_Z) * PPM));
+      const y1 = Math.min(H - 1, Math.ceil((collider.z + reach - MIN_Z) * PPM));
+      for (let y = y0; y <= y1; y += 1) {
+        for (let x = x0; x <= x1; x += 1) {
+          const dx = MIN_X + (x + 0.5) / PPM - collider.x;
+          const dz = MIN_Z + (y + 0.5) / PPM - collider.z;
+          // Local axes as shared/collision.ts has them.
+          const along = dx * collider.cos - dz * collider.sin;
+          const across = dx * collider.sin + dz * collider.cos;
+          const inside = Math.min(collider.hw - Math.abs(along), collider.hd - Math.abs(across));
+          mask[y * W + x] = Math.max(mask[y * W + x], smooth(-0.1, 0.12, inside));
+        }
+      }
+    } else if (includeAll && collider.r >= 0.25 && !treeAt(collider.x, collider.z)) {
+      stamp(mask, (collider.x - MIN_X) * PPM, (collider.z - MIN_Z) * PPM, collider.r * PPM * 1.3, 1, true);
+    }
+  }
+  if (includeAll) {
+    // With no render, every structure still gets a small mark where it stands.
+    for (const piece of LAYOUT.STRUCTURES) {
+      const size = { pillarRing: 0, lantern: 0.5, brazier: 0.8, camp: 2.2, tower: 4.2, runeCircle: 0, chalkboard: 0, graves: 1.6, cart: 1.4 }[piece.kind] ?? 1.2;
+      if (size > 0) stamp(mask, (piece.x - MIN_X) * PPM, (piece.z - MIN_Z) * PPM, size * piece.scale * PPM, 1, true);
+      if (piece.kind === 'pillarRing') {
+        for (let i = 0; i < 10; i += 1) {
+          const angle = piece.yaw + Math.PI / 2 + ((i + 1) / 12) * Math.PI * 2;
+          stamp(mask, (piece.x + Math.sin(angle) * 15 * piece.scale - MIN_X) * PPM, (piece.z + Math.cos(angle) * 15 * piece.scale - MIN_Z) * PPM, 0.9 * PPM, 1, true);
+        }
+      }
+    }
+  }
+  return mask;
+}
+
+async function paint(synthetic) {
+  const worldX = (x) => MIN_X + ((x + 0.5) / W) * (MAX_X - MIN_X);
+  const worldZ = (y) => MIN_Z + ((y + 0.5) / H) * (MAX_Z - MIN_Z);
+  const toPixelX = (wx) => ((wx - MIN_X) / (MAX_X - MIN_X)) * W;
+  const toPixelY = (wz) => ((wz - MIN_Z) / (MAX_Z - MIN_Z)) * H;
+
+  let lit;
+  let plain;
+  let props;
+  let built;
+  const walls = wallMask(synthetic);
+  if (synthetic) {
+    console.log('painting from the map data alone (no renders)');
+    built = walls;
+    props = walls.slice();
+    lit = new Float32Array(W * H * 3).fill(0.55);
+    plain = lit;
+  } else {
+    console.log('reading renders');
+    lit = await readColor('lit');
+    plain = await readColor('plain');
+    props = await readAlpha('props');
+    built = await readAlpha('built');
+    reportAlignment(await readAlpha('bonfire'));
+    for (let i = 0; i < W * H; i += 1) {
+      built[i] = Math.max(built[i], walls[i]);
+      props[i] = Math.max(props[i], walls[i]);
+    }
+  }
 
   console.log('building the land');
-  const road = toLine(data.road);
-  const trails = (data.trails ?? []).map(toLine);
-  const eroded = erodedField(data.bounds, road, data.hills ?? [], (data.camps ?? []).find((camp) => camp.kind === 'bull_boss'));
-  const grid = heightGrid({ minX, maxX, minZ, maxZ }, W, H, pixelsPerMeter, eroded);
+  const eroded = erodedField();
+  const grid = heightGrid({ minX: MIN_X, maxX: MAX_X, minZ: MIN_Z, maxZ: MAX_Z }, W, H, PPM, eroded);
   const heights = grid.heights;
   const land = buildRelief(grid);
   const hachures = traceHachures(grid, land, 1.7);
   const contours = traceContours(grid, land);
 
-  // The long thin walls along x = -60, x = 60 and z = 112 read as ruled lines on a map, so here they're shown in broken stretches.
   console.log('painting');
-  const cut = new Float32Array(W * H);
-  const wallGap = (along, seed) => smooth(0.47, 0.5, fbm(along * 0.075 + seed, seed * 3.1, 2) + 0.03);
-  for (let y = 0; y < H; y += 1) {
-    const wz = worldZ(y);
-    for (let x = 0; x < W; x += 1) {
-      const wx = worldX(x);
-      let gone = 0;
-      if (Math.abs(wx + 60) < 3.4 && wz > -90 && wz < 116) gone = wallGap(wz, 13);
-      if (Math.abs(wx - 60) < 3.4 && wz > -90 && wz < 116) gone = Math.max(gone, wallGap(wz, 41));
-      if (Math.abs(wz - 112) < 3.4 && (wx < -56 || wx > 56)) gone = Math.max(gone, wallGap(wx, 29));
-      cut[y * W + x] = gone;
-    }
-  }
-
-  // Bare trees out in the open, mostly the graveyard's, look like a sheet of identical stamps from above. Some are left off, more and
-  // more toward the west, and the rest go in as a faint, soft mass over a dark pool of ground.
-  const graveTree = new Float32Array(W * H);
-  const graveGone = new Float32Array(W * H);
-  const pool = new Float32Array(W * H);
+  // Forest mass: a painted crown under every tree, the real ones and the woods beyond the edge.
   const crown = new Float32Array(W * H);
   const crownLight = new Float32Array(W * H);
   const crownShadow = new Float32Array(W * H);
   const groundColor = [0, 0, 0];
-  const stands = [];
-  for (const batch of data.props) {
-    if (!batch.node.startsWith('tree_')) continue;
-    for (let i = 0; i + 3 < batch.items.length; i += 4) stands.push({ wx: batch.items[i], wz: batch.items[i + 1], scale: batch.items[i + 3] });
-  }
-  // The forest's edge wanders with the ground under it, so a few painted trees spill past the real ones.
-  for (let gx = 24; gx < 244; gx += 7) {
-    for (let gz = -118; gz < 136; gz += 7) {
-      if (gx > 60 && gz > -92 && gz < 112) continue;
-      const wx = gx + hash(gx, gz) * 7;
-      const wz = gz + hash(gz, gx + 3) * 7;
-      if (hash(gx * 3, gz * 5) < groundAt(wx, wz, groundColor) * 0.9) stands.push({ wx, wz, scale: 0.8 + hash(gx, gz + 9) * 0.5 });
-    }
-  }
-  let graveyardTrees = 0;
-  for (const { wx, wz, scale } of stands) {
+  const real = realTrees();
+  const stands = [...real, ...paintedTrees({ minX: MIN_X - 8, maxX: MAX_X + 8, minZ: MIN_Z - 8, maxZ: MAX_Z + 8 }, 5.2, real)];
+  for (const { wx, wz, scale, real: isReal } of stands) {
     const seed = hash(wx * 37, wz * 91);
     const cx = toPixelX(wx);
     const cy = toPixelY(wz);
-    const forestHere = groundAt(wx, wz, groundColor);
-    if (wx < -58 || (wz > 118 && forestHere < 0.2)) {
-      graveyardTrees += 1;
-      const thin = smooth(-112, -168, wx + (noise(wz * 0.05, 7) - 0.5) * 40) * 0.72;
-      const hidden = seed < thin;
-      const reach = Math.ceil(6.5 * pixelsPerMeter);
-      for (let y = Math.max(0, Math.floor(cy) - reach); y <= Math.min(H - 1, Math.ceil(cy) + reach); y += 1) {
-        for (let x = Math.max(0, Math.floor(cx) - reach); x <= Math.min(W - 1, Math.ceil(cx) + reach); x += 1) {
-          if (Math.hypot(x - cx, y - cy) > reach) continue;
-          if (hidden) graveGone[y * W + x] = 1;
-          else graveTree[y * W + x] = 1;
-        }
-      }
-      stamp(pool, cx, cy, (11 + seed * 7) * pixelsPerMeter, hidden ? 0.14 : 0.3, false);
-      continue;
-    }
-    // A real tree that the wandering edge has left out in the open still stands, but without a painted crown.
-    if (forestHere < 0.2 && wx > 58 && wz > -94 && wz < 114) continue;
-    const inForest = forestHere > 0.2;
-    const meters = (inForest ? 4.4 + seed * 2.2 : 2.6 + seed * 1.2) * Math.max(0.8, Math.min(1.5, scale));
-    const radius = meters * pixelsPerMeter;
-    stamp(crownShadow, cx + radius * 0.7, cy + radius * 0.7, radius * 1.15, inForest ? 0.5 : 0.16, true);
+    const meters = (isReal ? 3.6 + seed * 1.8 : 3.4 + seed * 1.6) * Math.max(0.8, Math.min(1.5, scale));
+    const radius = meters * PPM;
+    stamp(crownShadow, cx + radius * 0.55, cy + radius * 0.6, radius * 1.1, 0.5, true);
     const reach = Math.ceil(radius * 1.25);
     for (let y = Math.max(0, Math.floor(cy) - reach); y <= Math.min(H - 1, Math.ceil(cy) + reach); y += 1) {
       for (let x = Math.max(0, Math.floor(cx) - reach); x <= Math.min(W - 1, Math.ceil(cx) + reach); x += 1) {
         const dx = (x - cx) / radius;
         const dy = (y - cy) / radius;
-        const lobes = (noise(x * 0.11 + seed * 90, y * 0.11) - 0.5) * 0.55;
+        const lobes = (noise(x * 0.07 + seed * 90, y * 0.07) - 0.5) * 0.55;
         const shape = 1 - smooth(0.55, 1.05, Math.hypot(dx, dy) + lobes);
         if (shape <= 0) continue;
         const at = y * W + x;
-        const amount = shape * (inForest ? 1 : 0.5);
-        if (amount > crown[at]) {
-          crown[at] = amount;
+        if (shape > crown[at]) {
+          crown[at] = shape;
           // Rounded like a ball lit from the northwest.
-          crownLight[at] = 0.5 + (-dx * SUN[0] - dy * SUN[2]) * -0.62 + (noise(x * 0.31, y * 0.31) - 0.5) * 0.5;
+          crownLight[at] = 0.5 + (-dx * SUN[0] - dy * SUN[2]) * -0.62 + (noise(x * 0.2, y * 0.2) - 0.5) * 0.5;
         }
       }
     }
   }
-  console.log(`  ${stands.length} trees, ${graveyardTrees} standing alone`);
-  // The empty land west of the graveyard's trees gets a few dark drifts, so that the wood fades out rather than stopping.
-  for (let gx = -240; gx < -150; gx += 13) {
-    for (let gz = -90; gz < 112; gz += 13) {
-      if (fbm(gx * 0.03 + 4, gz * 0.03, 2) > 0.39) stamp(pool, toPixelX(gx + hash(gx, gz) * 13), toPixelY(gz + hash(gz, gx) * 13), (9 + hash(gz, gx + 5) * 8) * pixelsPerMeter, 0.16, false);
-    }
-  }
-  const treeAlpha = new Float32Array(W * H);
-  for (let i = 0; i < W * H; i += 1) {
-    const keep = (1 - cut[i]) * (1 - graveGone[i]);
-    built[i] *= keep;
-    const standing = props[i] * keep;
-    treeAlpha[i] = standing * graveTree[i] * (1 - built[i]);
-    props[i] = Math.max(built[i], standing * (1 - graveTree[i]));
-  }
-  const treeSoft = blur(treeAlpha, W, H, 2.5);
-  const poolSoft = blur(pool, W, H, 3 * pixelsPerMeter);
+  console.log(`  ${real.length} trees from the map, ${stands.length - real.length} painted beyond them`);
 
-  // Shadows on their own, softened and put back faint: at full strength the castle's towers paint stripes across the map.
-  const cutWide = blur(cut, W, H, 5);
+  // Shadows on their own, softened and put back faint.
   const shadowRaw = new Float32Array(W * H);
   for (let i = 0; i < shadowRaw.length; i += 1) {
     const a = lit[i * 3] * 0.3 + lit[i * 3 + 1] * 0.59 + lit[i * 3 + 2] * 0.11;
     const b = plain[i * 3] * 0.3 + plain[i * 3 + 1] * 0.59 + plain[i * 3 + 2] * 0.11;
-    shadowRaw[i] = mix(Math.min(1, (a + 0.012) / (b + 0.012)), 1, Math.max(Math.min(1, cutWide[i] * 2.5), graveGone[i], graveTree[i]));
+    shadowRaw[i] = Math.min(1, (a + 0.012) / (b + 0.012));
   }
   const shadows = blur(shadowRaw, W, H, 3);
-  const painted = kuwahara(plain, W, H, 1);
+  const painted = synthetic ? plain : kuwahara(plain, W, H, 1);
 
-  const crownShadowSoft = blur(crownShadow, W, H, 3);
-  const nearProps = blur(props, W, H, 4);
-  const builtEdge = blur(built, W, H, 1.4);
-  const builtNear = blur(built, W, H, 9);
+  const crownShadowSoft = blur(crownShadow, W, H, 4);
+  const nearProps = blur(props, W, H, 5);
+  const builtEdge = blur(built, W, H, 1.6);
+  const builtNear = blur(built, W, H, 10);
 
   // Contours keep clear of the graces and the spawn, where the map's own marks go.
   const clearing = new Float32Array(W * H);
-  for (const mark of [...data.graces, data.spawn]) stamp(clearing, toPixelX(mark.x), toPixelY(mark.z), 20 * pixelsPerMeter, 1, true);
+  for (const mark of [...MAP.graces, MAP.spawn]) stamp(clearing, toPixelX(mark.x), toPixelY(mark.z), 9 * PPM, 1, true);
 
   // Auto levels: the render's own brightness range mapped onto the ramp, ignoring the darkest and brightest few percent of what stands on the land.
   const histogram = new Uint32Array(256);
@@ -930,8 +1244,8 @@ async function paint() {
     }
     return 1;
   };
-  const blackPoint = percentile(0.02);
-  const whitePoint = percentile(0.985);
+  const blackPoint = synthetic ? 0.2 : percentile(0.02);
+  const whitePoint = synthetic ? 0.9 : Math.max(blackPoint + 0.05, percentile(0.985));
 
   const out = Buffer.alloc(W * H * 3);
   // Paper's tooth: random speckle, softened a little, so that it isn't one-pixel static.
@@ -954,8 +1268,9 @@ async function paint() {
       let g = groundColor[1];
       let b = groundColor[2];
 
-      // Whatever stands on the land keeps its render, graded onto the map's own ramp.
-      const standing = Math.min(1, props[at] * 1.3);
+      // Whatever stands on the land keeps its render, graded onto the map's own ramp. Built things fully; plants
+      // only faintly, over the painted crowns below, which read better from above than leaves seen end on.
+      const standing = Math.min(1, built[at] * 1.3 + Math.max(0, props[at] - built[at]) * 0.42);
       if (standing > 0) {
         const r0 = painted[at * 3];
         const g0 = painted[at * 3 + 1];
@@ -969,32 +1284,17 @@ async function paint() {
         b = mix(b, mix(tone[2], b0 * scale, 0.14), standing);
       }
 
-      // The graveyard's wood: dark ground pooled under it, and the trees themselves only faintly.
-      const pooled = Math.min(1, poolSoft[at]) * 0.42;
-      if (pooled > 0) {
-        r *= 1 - pooled;
-        g *= 1 - pooled;
-        b *= 1 - pooled * 0.9;
-      }
-      const tree = Math.min(1, treeSoft[at] * 1.5) * 0.45;
-      if (tree > 0) {
-        r = mix(r, 0.13, tree);
-        g = mix(g, 0.1, tree);
-        b = mix(b, 0.075, tree);
-      }
-
-      // Forest mass: painted crowns under the rendered branches.
-      const c = crown[at] * (1 - mountain * 0.85);
+      // Forest mass: painted crowns under the rendered branches. Bare rock crests carry fewer.
+      const c = crown[at] * (1 - mountain * 0.75) * (1 - built[at]);
       if (c > 0) {
         const l = Math.min(1, Math.max(0, crownLight[at]));
-        const amount = c * mix(0.92, 0.55, props[at]);
-        r = mix(r, mix(0.098, 0.25, l), amount);
-        g = mix(g, mix(0.095, 0.225, l), amount);
-        b = mix(b, mix(0.066, 0.14, l), amount);
+        const amount = c * 0.9;
+        r = mix(r, mix(0.09, 0.27, l), amount);
+        g = mix(g, mix(0.088, 0.24, l), amount);
+        b = mix(b, mix(0.06, 0.15, l), amount);
       }
 
-      // Mountains are painted from the height alone. The render's rocks stop dead at the walkable edge, in long
-      // straight lines, so only the castle and tree crowns stay on top.
+      // Bare rock on the far crests, painted from the height alone.
       if (mountain > 0) {
         rockAt(wx, wz, height, rock);
         const keep = mountain * (1 - built[at]) * (1 - c * 0.9);
@@ -1004,20 +1304,21 @@ async function paint() {
       }
 
       // The road and trails stay pale and easy to find, with a hand-inked edge.
-      const nearRoad = wx > -26 && wx < 26;
-      const edgeNoise = (noise(wx * 0.5, wz * 0.5) - 0.5) * 0.9;
-      const roadDistance = nearRoad ? distanceTo(road, wx, wz) + edgeNoise : 99;
+      const edgeNoise = (noise(wx * 0.5, wz * 0.5) - 0.5) * 0.7;
+      const roadDistance = wx > -12 && wx < 12 ? distanceTo(ROAD_LINE, wx, wz) + edgeNoise : 99;
       let trailDistance = 99;
-      if (wx > -24 && wz > -30 && wz < 130) for (const trail of trails) trailDistance = Math.min(trailDistance, distanceTo(trail, wx, wz) + edgeNoise);
-      const roadPale = 1 - smooth(1.5, 2.5, roadDistance);
-      const roadInk = (1 - smooth(2.3, 3.3, roadDistance)) * (1 - roadPale);
-      const trailPale = 1 - smooth(0.7, 1.5, trailDistance);
-      const paleAmount = Math.max(roadPale * 0.86, trailPale * 0.52);
-      const inkAmount = roadInk * 0.3;
+      for (const trail of TRAIL_LINES) trailDistance = Math.min(trailDistance, distanceTo(trail, wx, wz) + edgeNoise);
+      const half = LAYOUT.ROAD_WIDTH / 2;
+      const roadPale = 1 - smooth(half - 0.9, half + 0.1, roadDistance);
+      const roadInk = (1 - smooth(half, half + 0.9, roadDistance)) * (1 - roadPale);
+      const trailPale = 1 - smooth(0.9, 1.8, trailDistance);
+      const trailInk = (1 - smooth(1.6, 2.3, trailDistance)) * (1 - trailPale);
+      const paleAmount = Math.max(roadPale * 0.82, trailPale * 0.55) * (1 - c * 0.7);
+      const inkAmount = Math.max(roadInk * 0.32, trailInk * 0.16) * (1 - c * 0.7);
       if (paleAmount > 0 || inkAmount > 0) {
-        r = mix(mix(r, 0.78, paleAmount), INK[0], inkAmount);
-        g = mix(mix(g, 0.68, paleAmount), INK[1], inkAmount);
-        b = mix(mix(b, 0.5, paleAmount), INK[2], inkAmount);
+        r = mix(mix(r, 0.8, paleAmount), INK[0], inkAmount);
+        g = mix(mix(g, 0.7, paleAmount), INK[1], inkAmount);
+        b = mix(mix(b, 0.52, paleAmount), INK[2], inkAmount);
       }
 
       const relief = land.relief[at];
@@ -1027,43 +1328,44 @@ async function paint() {
 
       // Cast shadows, and the faint dark that gathers around everything standing on the ground.
       const shadow = Math.min(mix(1, shadows[at], 0.42 + 0.58 * (1 - Math.min(1, builtNear[at] * 1.5))), 1 - crownShadowSoft[at] * (1 - c));
-      const shadowed = 1 - (1 - shadow) * 0.72;
-      r *= shadowed * mix(0.9, 1, shadow) * (1 - nearProps[at] * 0.08);
-      g *= shadowed * mix(0.87, 1, shadow) * (1 - nearProps[at] * 0.08);
-      b *= shadowed * mix(0.78, 1, shadow) * (1 - nearProps[at] * 0.08);
+      const shadowed = 1 - (1 - shadow) * 0.7;
+      r *= shadowed * mix(0.9, 1, shadow) * (1 - nearProps[at] * 0.06);
+      g *= shadowed * mix(0.87, 1, shadow) * (1 - nearProps[at] * 0.06);
+      b *= shadowed * mix(0.78, 1, shadow) * (1 - nearProps[at] * 0.06);
 
-      // A faint dark line just outside the castle and ruins, so they read like drawn plans without a halo.
+      // A faint dark line just outside walls and ruins, so they read like drawn plans without a halo.
       const outline = Math.min(1, Math.max(0, builtEdge[at] - built[at]) * 3.6);
       if (outline > 0) {
-        r = mix(r, INK[0], outline * 0.4);
-        g = mix(g, INK[1], outline * 0.4);
-        b = mix(b, INK[2], outline * 0.4);
+        r = mix(r, INK[0], outline * 0.45);
+        g = mix(g, INK[1], outline * 0.45);
+        b = mix(b, INK[2], outline * 0.45);
       }
       if (built[at] > 0) {
-        const lift = 1 + built[at] * 0.12;
+        const lift = 1 + built[at] * 0.14;
         r *= lift;
         g *= lift;
         b *= lift * 0.97;
       }
 
       // Hachures on the steep faces, then contours, kept off everything the land is carrying.
-      const clear = (1 - Math.min(1, nearProps[at] * 1.5)) * (1 - c * 0.8) * (1 - Math.max(roadPale, roadInk, trailPale * 0.7)) * (1 - Math.min(1, builtNear[at] * 1.5)) * (1 - clearing[at]);
-      const hachure = Math.min(1, hachures[at] * 0.9) * 0.36 * (1 - built[at]);
+      // Contours run on through the woods, fainter under the canopy, so the hills still read.
+      const clear = (1 - c * 0.5) * (1 - Math.max(roadPale, roadInk, trailPale * 0.7)) * (1 - Math.min(1, builtNear[at] * 1.5)) * (1 - clearing[at]);
+      const hachure = Math.min(1, hachures[at] * 0.9) * 0.36 * (1 - built[at]) * (1 - c * 0.6);
       if (hachure > 0) {
         r = mix(r, INK[0], hachure);
         g = mix(g, INK[1], hachure);
         b = mix(b, INK[2], hachure);
       }
-      const line = (Math.min(1, contours.thin[at] * 1.3) * 0.14 + Math.min(1, contours.index[at] * 1.3) * 0.3) * clear;
+      const line = (Math.min(1, contours.thin[at] * 1.3) * 0.16 + Math.min(1, contours.index[at] * 1.3) * 0.32) * clear;
       if (line > 0) {
         r = mix(r, UMBER[0], line);
         g = mix(g, UMBER[1], line);
         b = mix(b, UMBER[2], line);
       }
 
-      // Old paper: fine grain and slow blotches. The burn at the edges is now drawn on screen, around the whole view.
+      // Old paper: fine grain and slow blotches. The burn at the edges is drawn on screen, around the whole view.
       const fine = (hash(x, y) - 0.5) * 0.7 + grain[at] * 9;
-      const blotch = fbm(x * 0.006, y * 0.006, 3) - 0.45;
+      const blotch = fbm(x * 0.004, y * 0.004, 3) - 0.45;
       const paper = 1 + fine * 0.05 + blotch * 0.14;
       const o = at * 3;
       out[o] = Math.round(Math.min(1, Math.max(0, r * paper)) * 255);
@@ -1075,15 +1377,14 @@ async function paint() {
   mkdirSync(dirname(OUT), { recursive: true });
   const info = await sharp(out, { raw: { width: W, height: H, channels: 3 } }).webp({ quality: 88, effort: 6, smartSubsample: true }).toFile(OUT);
   console.log(`wrote ${OUT}: ${info.width}x${info.height}, ${(info.size / 1048576).toFixed(2)} MB`);
-  await paintSurround(data, eroded);
+  await paintSurround(eroded);
 }
 
 /**
- * The same mountains carried on past the map, in the map's own paint but dimmer, and fading out into the frame.
- * Dimmed about as much as unexplored land, because almost every new player's sheet ends in the unexplored veil.
+ * The same wooded hills carried on past the map, in the map's own paint but dimmer, and fading out into the
+ * frame. Dimmed about as much as unexplored land, because many sheets end in the unexplored veil.
  */
-async function paintSurround(data, eroded) {
-  const { minX, maxX, minZ, maxZ } = data.bounds;
+async function paintSurround(eroded) {
   const area = SURROUND;
   const ppm = area.pixelsPerMeter;
   const width = (area.maxX - area.minX) * ppm;
@@ -1092,6 +1393,31 @@ async function paintSurround(data, eroded) {
   const land = buildRelief(grid);
   const hachures = traceHachures(grid, land, 2.6);
   const contours = traceContours(grid, land);
+  // The canopy, stamped coarsely: at this size a tree is a few pixels.
+  const crown = new Float32Array(width * height);
+  const crownLight = new Float32Array(width * height);
+  const real = realTrees();
+  // The game's own trees past the edge, then painted ones on out to the hills.
+  for (const { wx, wz, scale } of [...real, ...paintedTrees(area, 5.6, real)]) {
+    const cx = (wx - area.minX) * ppm;
+    const cy = (wz - area.minZ) * ppm;
+    const at = Math.min(height - 1, Math.max(0, Math.round(cy))) * width + Math.min(width - 1, Math.max(0, Math.round(cx)));
+    if (hash(wx * 3, wz * 7) < land.mountain[at] * 0.85) continue;
+    const radius = (3.8 + hash(wx, wz) * 1.6) * scale * ppm;
+    const reach = Math.ceil(radius * 1.2);
+    for (let y = Math.max(0, Math.floor(cy) - reach); y <= Math.min(height - 1, Math.ceil(cy) + reach); y += 1) {
+      for (let x = Math.max(0, Math.floor(cx) - reach); x <= Math.min(width - 1, Math.ceil(cx) + reach); x += 1) {
+        const dx = (x - cx) / radius;
+        const dy = (y - cy) / radius;
+        const shape = 1 - smooth(0.5, 1.05, Math.hypot(dx, dy) + (noise(x * 0.3, y * 0.3) - 0.5) * 0.4);
+        const i = y * width + x;
+        if (shape > crown[i]) {
+          crown[i] = shape;
+          crownLight[i] = 0.5 + (-dx * SUN[0] - dy * SUN[2]) * -0.62;
+        }
+      }
+    }
+  }
   const out = Buffer.alloc(width * height * 4);
   const ground = [0, 0, 0];
   const rock = [0, 0, 0];
@@ -1102,15 +1428,25 @@ async function paintSurround(data, eroded) {
       const wx = area.minX + (x + 0.5) / ppm;
       const o = at * 4;
       // Under the middle of the sheet nothing shows, and empty pixels cost next to nothing to store.
-      if (wx > minX + 40 && wx < maxX - 40 && wz > minZ + 40 && wz < maxZ - 40) continue;
+      if (wx > MIN_X + 40 && wx < MAX_X - 40 && wz > MIN_Z + 40 && wz < MAX_Z - 40) continue;
       groundAt(wx, wz, ground);
       rockAt(wx, wz, grid.heights[at], rock);
       const m = land.mountain[at];
-      let r = mix(ground[0], rock[0], m) * land.relief[at];
-      let g = mix(ground[1], rock[1], m) * land.relief[at];
-      let b = mix(ground[2], rock[2], m) * land.relief[at];
-      const hachure = Math.min(1, hachures[at] * 1.3) * 0.2;
-      const line = Math.min(1, contours.index[at] * 1.3) * 0.22;
+      let r = mix(ground[0], rock[0], m);
+      let g = mix(ground[1], rock[1], m);
+      let b = mix(ground[2], rock[2], m);
+      const c = crown[at] * (1 - m * 0.7);
+      if (c > 0) {
+        const l = Math.min(1, Math.max(0, crownLight[at]));
+        r = mix(r, mix(0.09, 0.27, l), c * 0.85);
+        g = mix(g, mix(0.088, 0.24, l), c * 0.85);
+        b = mix(b, mix(0.06, 0.15, l), c * 0.85);
+      }
+      r *= land.relief[at];
+      g *= land.relief[at];
+      b *= land.relief[at];
+      const hachure = Math.min(1, hachures[at] * 1.3) * 0.2 * (1 - c * 0.6);
+      const line = (Math.min(1, contours.thin[at] * 1.3) * 0.1 + Math.min(1, contours.index[at] * 1.3) * 0.24) * (1 - c * 0.5);
       r = mix(mix(r, INK[0], hachure), UMBER[0], line);
       g = mix(mix(g, INK[1], hachure), UMBER[1], line);
       b = mix(mix(b, INK[2], hachure), UMBER[2], line);
@@ -1119,7 +1455,7 @@ async function paintSurround(data, eroded) {
       out[o] = Math.round(Math.min(1, mix(luma, r, 0.75) * dim) * 255);
       out[o + 1] = Math.round(Math.min(1, mix(luma, g, 0.75) * dim) * 255);
       out[o + 2] = Math.round(Math.min(1, mix(luma, b, 0.75) * dim) * 255);
-      const fade = Math.min(smooth(0, 80, wx - area.minX), smooth(0, 80, area.maxX - wx), smooth(0, 60, wz - area.minZ), smooth(0, 60, area.maxZ - wz));
+      const fade = Math.min(smooth(0, 70, wx - area.minX), smooth(0, 70, area.maxX - wx), smooth(0, 60, wz - area.minZ), smooth(0, 60, area.maxZ - wz));
       out[o + 3] = Math.round(fade * 255);
     }
   }
@@ -1128,18 +1464,18 @@ async function paintSurround(data, eroded) {
   console.log(`wrote ${path}: ${info.width}x${info.height}, ${(info.size / 1048576).toFixed(2)} MB`);
 }
 
-
 /** Each grace has a bonfire model standing on it. Its pixels should center where the map data says the grace is. */
-function reportAlignment(mask, data) {
-  const { minX, maxX, minZ, maxZ } = data.bounds;
-  for (const grace of data.graces) {
-    const px = ((grace.x - minX) / (maxX - minX)) * W;
-    const py = ((grace.z - minZ) / (maxZ - minZ)) * H;
+function reportAlignment(mask) {
+  console.log('grace alignment (bonfire render against the map point):');
+  for (const grace of MAP.graces) {
+    const px = ((grace.x - MIN_X) / (MAX_X - MIN_X)) * W;
+    const py = ((grace.z - MIN_Z) / (MAX_Z - MIN_Z)) * H;
     let total = 0;
     let sx = 0;
     let sy = 0;
-    for (let y = Math.max(0, Math.round(py - 40)); y < Math.min(H, py + 40); y += 1) {
-      for (let x = Math.max(0, Math.round(px - 40)); x < Math.min(W, px + 40); x += 1) {
+    const reach = 3 * PPM;
+    for (let y = Math.max(0, Math.round(py - reach)); y < Math.min(H, py + reach); y += 1) {
+      for (let x = Math.max(0, Math.round(px - reach)); x < Math.min(W, px + reach); x += 1) {
         const value = mask[y * W + x];
         total += value;
         sx += (x + 0.5) * value;
@@ -1147,9 +1483,19 @@ function reportAlignment(mask, data) {
       }
     }
     const offset = total > 0 ? `${(sx / total - px).toFixed(1)}, ${(sy / total - py).toFixed(1)} px` : 'no bonfire found';
-    console.log(`  ${grace.name}: map point (${px.toFixed(0)}, ${py.toFixed(0)}), bonfire offset ${offset}`);
+    console.log(`  ${grace.id} ${grace.name}: map point (${px.toFixed(0)}, ${py.toFixed(0)}), bonfire offset ${offset}`);
   }
 }
 
-if (!REUSE || !existsSync(join(CACHE, 'data.json'))) await render();
-await paint();
+const haveRenders = ['props', 'built', 'bonfire', 'lit', 'plain'].every((name) => existsSync(join(CACHE, `${name}.png`)));
+let synthetic = DATA_ONLY;
+if (!synthetic && !(REUSE && haveRenders)) {
+  try {
+    await render();
+  } catch (error) {
+    console.log(`Chrome could not render the map (${error instanceof Error ? error.message : error}).`);
+    console.log('Painting from the map data alone instead. Run this again once Chrome and the dev server work, for the full render.');
+    synthetic = true;
+  }
+}
+await paint(synthetic);
