@@ -5,7 +5,10 @@ import { GameClient, type BossHud, type HudState, type TitleCard } from '../game
 import { BOSS_NAME } from '../../../shared/boss';
 import { findGrace, TRAVEL_BLOCK_TEXT, TRAVEL_COOLDOWN_SECONDS } from '../../../shared/graces';
 import { MAP } from '../../../shared/mapData';
+<<<<<<< HEAD
+=======
 import type { DuelAction, DuelStatus } from '../../../shared/protocol';
+>>>>>>> origin/main
 import type { ConnectionStatus } from '../game/net';
 import { BinaryDust } from '../components/BinaryDust';
 import { controlsFor } from '../components/Hud';
@@ -34,6 +37,8 @@ const STATUS_MESSAGE: Partial<Record<ConnectionStatus, string>> = {
 
 const BANNER_MS = 2600;
 
+<<<<<<< HEAD
+=======
 const DUEL_TEXT: Record<DuelStatus['phase'], (opponent: string) => string> = {
   incoming: (name) => `${name} challenged you. Pause to respond.`,
   outgoing: (name) => `Waiting for ${name} to respond.`,
@@ -46,6 +51,7 @@ const DUEL_TEXT: Record<DuelStatus['phase'], (opponent: string) => string> = {
   lost: (name) => `You lost the duel against ${name}.`,
 };
 
+>>>>>>> origin/main
 /** A title card fades in for 0.5 s, holds, then fades out for 1 s. pages.css has the same timings. */
 const TITLE_HOLD_MS: Record<TitleCard['kind'], number> = { boss: 2600, victory: 3500 };
 const TITLE_FADE_MS = 1500;
@@ -650,6 +656,8 @@ export function GamePage() {
                 Settings
               </button>
             </div>
+<<<<<<< HEAD
+=======
             <section aria-label="Player duels">
               {duel && <p role="status">{DUEL_TEXT[duel.phase](duel.opponent)}</p>}
               <div className="game__menu-buttons">
@@ -674,6 +682,7 @@ export function GamePage() {
                 )}
               </div>
             </section>
+>>>>>>> origin/main
             <dl className="game__keys">
               {controlsFor(device).map(({ action, label }) => (
                 <div key={action}>

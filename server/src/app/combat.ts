@@ -418,7 +418,11 @@ interface Meteor {
 
 /**
  * A boss projectile: a Bit Bolt, a Fork Bomb orb or one of its shards. Only ever hurts fighters, so it's kept apart
+<<<<<<< HEAD
+ * from players' shots, which only hurt creatures. Its numbers are copied in at launch, already scaled.
+=======
  * from players' shots. Its numbers are copied in at launch, already scaled.
+>>>>>>> origin/main
  */
 interface BossShot {
   id: number;
@@ -843,6 +847,8 @@ export class World {
     move: BossMoveId | -1,
     knock = 1,
   ): boolean {
+<<<<<<< HEAD
+=======
     const { state } = player;
     const event: GameEvent =
       move < 0
@@ -854,6 +860,7 @@ export class World {
   private damagePlayer(
     player: WorldPlayer, damage: number, fromX: number, fromZ: number, yaw: number, event: GameEvent, knock = 1,
   ): boolean {
+>>>>>>> origin/main
     const { state, derived } = player;
     if (state.deadTime > 0 || isInvulnerable(state, derived)) return false;
     // A blow always stands you up. The menu closes with it, on the player's own screen.
@@ -869,8 +876,13 @@ export class World {
     const distance = Math.sqrt(dx * dx + dz * dz);
     // Never trust a knock that isn't a sane number: it would fling the player through the map.
     const scale = Number.isFinite(knock) && knock > 0 ? Math.min(knock, 4) : 1;
+<<<<<<< HEAD
+    state.knockX = (distance > 0 ? dx / distance : Math.sin(creature.yaw)) * scale;
+    state.knockZ = (distance > 0 ? dz / distance : Math.cos(creature.yaw)) * scale;
+=======
     state.knockX = (distance > 0 ? dx / distance : Math.sin(yaw)) * scale;
     state.knockZ = (distance > 0 ? dz / distance : Math.cos(yaw)) * scale;
+>>>>>>> origin/main
     state.staggerTime = STAGGER_SECONDS;
     // Being knocked off balance interrupts a swing, a heavy or a roll already under way.
     state.attackTime = 0;
@@ -1167,7 +1179,10 @@ export class World {
     const centreX = spot.x;
     const centreZ = spot.z;
     const radius = charged(heavy.radius, heavy.chargedRadius, share);
+<<<<<<< HEAD
+=======
     this.hitOpponentInArea(this.duelTarget(player, this.activeDuel(player)), damage, centreX, centreZ, radius);
+>>>>>>> origin/main
     const max = chargedCount(heavy.maxTargets, heavy.chargedMaxTargets, share);
     const targets = this.scratch;
     const distances = this.scratchDistance;
@@ -1212,7 +1227,10 @@ export class World {
     this.projectiles.push({
       id,
       owner: player,
+<<<<<<< HEAD
+=======
       duel: this.activeDuel(player),
+>>>>>>> origin/main
       x: state.x,
       z: state.z,
       dirX: Math.sin(state.yaw),
@@ -1281,10 +1299,13 @@ export class World {
     const dirX = Math.sin(state.yaw);
     const dirZ = Math.cos(state.yaw);
     const halfWidth = charged(heavy.width, heavy.chargedWidth, share) / 2;
+<<<<<<< HEAD
+=======
     const opponent = this.duelTarget(player, this.activeDuel(player));
     if (opponent) {
       this.hitOpponentInBand(opponent, damage, state.x, state.z, dirX, dirZ, clear, halfWidth);
     }
+>>>>>>> origin/main
     const max = chargedCount(heavy.maxTargets, heavy.chargedMaxTargets, share);
     const targets = this.scratch;
     const distances = this.scratchDistance;
@@ -1355,7 +1376,10 @@ export class World {
       this.projectiles.push({
         id,
         owner: player,
+<<<<<<< HEAD
+=======
         duel: this.activeDuel(player),
+>>>>>>> origin/main
         x: state.x,
         z: state.z,
         dirX: Math.sin(yaw),
@@ -2147,10 +2171,13 @@ export class World {
    */
   handleAction(player: WorldPlayer, action: PlayerAction): void {
     if (!this.takeActionToken(player, action.t === 'aim' ? AIM_ACTION_COST : 1)) return;
+<<<<<<< HEAD
+=======
     if (action.t === 'challenge' || action.t === 'duelReply' || action.t === 'duelCancel') {
       this.handleDuelAction(player, action);
       return;
     }
+>>>>>>> origin/main
     if (action.t === 'aim') {
       player.aimCreature = action.c;
       return;
@@ -2210,10 +2237,13 @@ export class World {
     if (state.resting > 0 || this.isBusy(player)) return;
     const grace = this.graceInReach(state);
     if (!grace) return;
+<<<<<<< HEAD
+=======
     if (this.activeDuel(player)) {
       this.refuse(player, 'duel_in_progress');
       return;
     }
+>>>>>>> origin/main
     // Sitting down writes a save, so rest, stand, rest can't be repeated faster than this.
     if (this.time < player.restReadyAt) {
       this.refuseTooSoon(player);
@@ -2369,10 +2399,13 @@ export class World {
    */
   private tryTravel(player: WorldPlayer, id: number): void {
     const { state } = player;
+<<<<<<< HEAD
+=======
     if (this.activeDuel(player)) {
       this.refuse(player, 'duel_in_progress');
       return;
     }
+>>>>>>> origin/main
     if (this.arena.isFighter(player)) {
       this.refuse(player, 'in_fight');
       return;
@@ -2488,6 +2521,11 @@ export class World {
   private emit(event: GameEvent, x: number, z: number, about: number): void {
     this.eventCount += 1;
     this.events.push({ text: JSON.stringify(event), x, z, about, order: this.eventCount, tick: this.tickNumber });
+  }
+
+  /** A separate observer gets only this tick's events, without consuming client event cursors. */
+  replayEvents(): GameEvent[] {
+    return this.events.filter((event) => event.tick === this.tickNumber).map((event) => JSON.parse(event.text) as GameEvent);
   }
 
   /** Call before a round of snapshotFor: what's the same for everyone is built only once. */
