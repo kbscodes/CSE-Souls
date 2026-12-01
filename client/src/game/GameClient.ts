@@ -8,11 +8,7 @@ import { findGrace, GRACE_REST_RANGE, TRAVEL_BLOCK_TEXT, travelBlock, type Trave
 import { BOSS_GRACE_ID, FOG_GATE } from '../../../shared/layout';
 import { MAP } from '../../../shared/mapData';
 import type { MapGrace } from '../../../shared/mapTypes';
-<<<<<<< HEAD
-import type { BossSnapshot, CreatureSnapshot, GameEvent, PlayerInfo, RefusalReason } from '../../../shared/protocol';
-=======
 import type { BossSnapshot, CreatureSnapshot, DuelAction, DuelStatus, GameEvent, PlayerInfo, RefusalReason } from '../../../shared/protocol';
->>>>>>> origin/main
 import { DRINK_HEAL_TIME, HEAVY_CHARGING, HEAVY_NONE, JUMP_SECONDS, animationFor, deriveStats, isWindingUp, jumpHeight, type AnimationId, type Derived } from '../../../shared/sim';
 import { getSettings, outputScaleFor, SHAKE_SCALE, subscribeSettings, updateSettings, type Settings } from '../settings';
 import { bossMusic, sound, type FootSurface, type GameSfxName, type ImpactKind, type LoopHandle } from '../sound';

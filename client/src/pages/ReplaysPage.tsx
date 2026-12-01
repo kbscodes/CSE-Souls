@@ -123,7 +123,7 @@ export default function ReplaysPage() {
     : list;
   return <div className="page replays-page">
     <h1>Boss Replays</h1>
-    <p>Watch recent shared encounters with the Great Bull. Fights are saved after the boss falls or resets.</p>
+    <p>Watch recent shared fights with Hartlof The Bull. Fights are saved after the boss falls or resets.</p>
     <div className="replay-controls"><Link className="btn btn--ghost" to="/play">Return to game</Link>
       {id ? <Link className="btn btn--ghost" to={listUrl}>Back to replays</Link> : <button className="btn btn--ghost" onClick={() => setRefresh((n) => n + 1)}>Refresh</button>}
     </div>
@@ -148,8 +148,8 @@ export default function ReplaysPage() {
         <span>{new Date(item.startedAt).toLocaleString()} · {time(item.durationMs)}</span>
         <span>{item.participants.join(', ')}</span>
       </Link>)} </div> : <p>{scope === 'mine'
-        ? 'No saved fights include you yet. Challenge Cinderhorn, or choose All players to watch other encounters.'
+        ? 'No saved fights include you yet. Challenge Hartlof The Bull, or choose All players to watch other encounters.'
         : player.trim() ? 'No saved fights match that player. Try another username or clear the search.'
-        : 'No boss fights have been recorded yet. Challenge Cinderhorn, then return here once the encounter ends.'}</p>)}
+        : 'No boss fights have been recorded yet. Challenge Hartlof The Bull, then return here once the encounter ends.'}</p>)}
   </div>;
 }

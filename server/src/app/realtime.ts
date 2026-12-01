@@ -21,23 +21,14 @@ import { avatarUrl } from './avatars.js';
 import { parseAction, parseInput, withLoadTestCreatures, World, type WorldPlayer } from './combat.js';
 import { Mode } from './creatures.js';
 import { ProgressStore } from './progress.js';
-<<<<<<< HEAD
-<<<<<<< HEAD
 import { ReplayRecorder } from './replayRecorder.js';
 import { saveReplay } from './replayStore.js';
 import { BOSS_ARENA } from '../../../shared/boss.js';
 import { CREATURE_BY_ID } from '../../../shared/creatures.js';
-=======
-=======
->>>>>>> origin/main
 import { sessions } from './sessions.js';
 
 /** The grace ids on today's map. A save may hold others from an older map, which are dropped on the way in. */
 const CURRENT_GRACES = new Set(MAP.graces.map((grace) => grace.id));
-<<<<<<< HEAD
->>>>>>> e2c35c4113889e6da4918047a61e36ed6458e216
-=======
->>>>>>> origin/main
 
 const HEARTBEAT_MS = 25_000;
 const MAX_MESSAGE_BYTES = 1024;
@@ -282,8 +273,9 @@ function recordBossFight(): void {
       hp: boss.health, stance: boss.boss?.stance ?? 0,
     },
     events: world.replayEvents().filter((e) =>
-      ('c' in e && e.c === boss.id) || ('by' in e && ids.has(e.by)) || ('v' in e && ids.has(e.v)) ||
-      ('x' in e && 'z' in e && Math.hypot(e.x - BOSS_ARENA.x, e.z - BOSS_ARENA.z) <= 65)),
+      ('c' in e && e.c === boss.id) || ('by' in e && typeof e.by === 'number' && ids.has(e.by)) || ('v' in e && typeof e.v === 'number' && ids.has(e.v)) ||
+      ('x' in e && 'z' in e && typeof e.x === 'number' && typeof e.z === 'number' &&
+        Math.hypot(e.x - BOSS_ARENA.x, e.z - BOSS_ARENA.z) <= 65)),
   });
 }
 
