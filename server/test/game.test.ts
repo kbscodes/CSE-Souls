@@ -59,7 +59,8 @@ const SPEED_MARGIN_INPUTS = 15;
 
 const PUBLIC_INFO_FIELDS = ['appearance', 'avatarUrl', 'classId', 'id', 'level', 'stats', 'username'];
 // criticalTime, then the arena's five: arena, fogTime, pullTime, pullX, pullZ.
-const SNAPSHOT_LENGTH = 28;
+// Includes the heavy-attack state and charge fields added to the shared wire format.
+const SNAPSHOT_LENGTH = 30;
 
 type Welcome = Extract<ServerMessage, { t: 'welcome' }>;
 type Snapshot = Extract<ServerMessage, { t: 's' }>;

@@ -84,7 +84,7 @@ At half health he awakens. He roars as binary dust gathers round him, launches s
 
 ### Still to come
 
-The table under Project status lists what's finished. Snapshots still send every player to every client, because interest management for players isn't built yet.
+The table under Project status lists what's finished. Player snapshots now use spatial interest management: only nearby players are sent to each client (see Objective 4).
 
 The plan for the rest of the game is in [docs/GAME_PLAN.md](docs/GAME_PLAN.md). Prompts for optional art are in [docs/IMAGE_PROMPTS.md](docs/IMAGE_PROMPTS.md). The site works without those images: until a file is added to `client/src/art/`, it shows art drawn in code.
 
@@ -170,7 +170,7 @@ To prove sessions survive a restart: log in, run `docker compose restart`, refre
 
 Two real browser players were also checked seeing each other on port 8080 with the security headers on.
 
-**Load test.** With 60 simulated players moving at 30 inputs per second, the app container used about 6% CPU on one laptop, each client got 14.8 snapshots per second and 41 KB/s down, and nobody was disconnected. All of this ran on one machine, so it does not measure real network conditions. Bandwidth per client also keeps growing with the player count until interest management is built.
+**Earlier load test (before player interest management).** With 60 simulated players moving at 30 inputs per second, the app container used about 6% CPU on one laptop, each client got 14.8 snapshots per second and 41 KB/s down, and nobody was disconnected. All of this ran on one machine, so it does not measure real network conditions. These numbers have not been remeasured for the spatial filtering implementation. Its savings depend on how spread out players are; a crowd in one arena still needs everyone's nearby updates.
 
 ## Frontend development
 
@@ -222,6 +222,37 @@ sudo certbot renew --webroot -w ./certbot/www --deploy-hook "docker compose -f c
 ```
 
 ## Objective 4
+
+### Nearby player updates: spatial interest management
+
+The server divides player positions into 64-meter square cells using a uniform spatial hash
+(`server/src/app/playerInterest.ts`). Once per tick, it rebuilds the index and packs each player's
+state once. For each viewer, it examines only cells intersecting a 120-meter radius, then performs
+exact squared-distance checks. This avoids scanning every player for every viewer when players are
+spread across the world. Rebuilding costs O(n); a query costs the number of inspected cells and local
+candidates. A dense crowd can still require O(n²) total delivery, because all players must see one another.
+
+A new player becomes visible at 100 meters and stays visible until beyond 120 meters. These different
+thresholds (hysteresis) prevent repeated appearance/disappearance at the boundary. The welcome message
+includes only nearby characters and the viewer. Subsequent ordered `join`/`leave` messages arrive before
+the corresponding snapshot, allowing the existing client to load/remove avatars and reset their movement
+history. Returning players receive fresh appearance/stats. A skipped network send does not advance visibility.
+Each client always receives its own state and input acknowledgement. The game HUD labels its roster
+**nearby (including you)**; the website's realm count still reports everyone online.
+
+This is a Systems and Networking / spatial-algorithms feature connected directly to multiplayer movement.
+Only player replication is filtered: simulation, combat, boss-fight membership, saved progress, and replay
+recording continue independently. Creature and event distance filtering retain their existing rules.
+The radii include a full boss arena, so fighters near one another remain visible.
+
+**Verification/demo:** from `server`, run `node --import tsx --test test/interest.test.ts`. Tests cover
+negative grid coordinates, distance boundaries, entering/leaving/reentry, disconnects, viewer teleports,
+skipped sends, and dense boss groups. A synthetic 50-player test compares serialized player-state arrays:
+when 49 players are distant, the viewer's movement payload is about 98% smaller; all 50 are retained when
+clustered in an arena. This is a payload comparison, not a measurement of total network traffic or FPS.
+For a live demo, connect two accounts, walk more than 120 meters apart and watch their nearby rosters,
+then approach within 100 meters and verify movement resumes. Browser WebSocket frames show the changing
+`p` array sizes and `join`/`leave` messages.
 
 ### Boss fight replays (Databases and Data)
 

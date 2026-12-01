@@ -157,20 +157,12 @@ function send(socket: WebSocket, message: ServerMessage | string): void {
   socket.send(typeof message === 'string' ? message : JSON.stringify(message));
 }
 
-function broadcast(message: ServerMessage, except?: Seat): void {
-  const text = JSON.stringify(message);
-  for (const seat of seats.values()) {
-    if (seat !== except) send(seat.connection.socket, text);
-  }
-}
-
 function takeSeat(userId: string): void {
   const existing = seats.get(userId);
   if (!existing) return;
   seats.delete(userId);
   world.removePlayer(existing.player);
   closeHard(existing.connection.socket, WS_CLOSE_REPLACED, 'Opened in another tab');
-  broadcast({ t: 'leave', id: existing.player.id });
   void progress.flushUser(userId);
 }
 
@@ -224,14 +216,14 @@ async function enterWorld(connection: Connection): Promise<void> {
     achievements: loaded.achievements,
   });
   const seat: Seat = { connection, player };
-  broadcast({ t: 'join', player: player.info });
   seats.set(userId, seat);
+  const nearby = world.initialVisiblePlayers(player);
 
   send(connection.socket, {
     t: 'welcome',
     you: player.id,
-    players: world.players.map((item) => item.info),
-    snapshot: world.players.map((item) => packSnapshot(item.id, item.state)),
+    players: nearby.map((other) => other.info),
+    snapshot: nearby.map((other) => packSnapshot(other.id, other.state)),
     binaryDust: player.dust,
     chests: [...player.chests],
     graces: [...player.graces],
@@ -247,7 +239,6 @@ function leaveWorld(connection: Connection): void {
   if (seat?.connection === connection) {
     seats.delete(userId);
     world.removePlayer(seat.player);
-    broadcast({ t: 'leave', id: seat.player.id });
     void progress.flushUser(userId);
   }
 }

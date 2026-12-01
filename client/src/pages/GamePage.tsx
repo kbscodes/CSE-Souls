@@ -522,7 +522,7 @@ export function GamePage() {
 
         <div className="game__online">
           <p>
-            {hud ? `${hud.online} ${hud.online === 1 ? 'player' : 'players'} online` : 'Connecting…'}
+            {hud ? `${hud.online} ${hud.online === 1 ? 'player' : 'players'} nearby (including you)` : 'Connecting…'}
             {hud && hud.ping > 0 && <small> · {hud.ping} ms delay</small>}
           </p>
           {hud && (

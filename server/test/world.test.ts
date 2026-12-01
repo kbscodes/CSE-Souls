@@ -1463,7 +1463,7 @@ describe('spawning', () => {
 });
 
 describe('snapshots', () => {
-  it('lists every player, with only the nearest 40 creatures within 90 meters', () => {
+  it('lists nearby players, with only the nearest 40 creatures within 90 meters', () => {
     const staged = stage({ camps: [staged_camp('deer', 60)] });
     const player = staged.join('ranger', 0);
     const other = staged.join('ranger', 0);
@@ -1474,7 +1474,7 @@ describe('snapshots', () => {
       creature.z = OPEN.z;
     });
     const snapshot = JSON.parse(snapshotText(staged, player)) as { a: number; p: number[][]; c: number[][] };
-    assert.deepEqual(snapshot.p.map((entry) => entry[0]).sort(), [player.id, other.id].sort());
+    assert.deepEqual(snapshot.p.map((entry) => entry[0]), [player.id]);
     assert.equal(snapshot.p[0].length, packSnapshot(player.id, player.state).length);
     assert.equal(snapshot.c.length, 40);
     const shown = new Set(snapshot.c.map((entry) => entry[0]));

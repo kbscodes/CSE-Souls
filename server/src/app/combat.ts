@@ -4,6 +4,7 @@
  * buttons) and nothing here reads damage, targets or positions from them. It knows nothing about
  * sockets or the database, which come in through WorldHooks.
  */
+import { PlayerInterest } from './playerInterest.js';
 import {
   ARENA_FOG,
   arenaArrival,
@@ -454,7 +455,9 @@ export class World {
   private nextProjectileId = 1;
   private events: QueuedEvent[] = [];
   private eventCount = 0;
-  private snapshotList = '[]';
+  private readonly playerInterest = new PlayerInterest<WorldPlayer>();
+  private readonly visiblePlayers = new WeakMap<WorldPlayer, Map<number, WorldPlayer>>();
+  private readonly packedPlayers = new Map<number, string>();
   private snapshotStamp = 0;
   private scratch: Creature[] = [];
   private readonly steered = { x: 0, z: 1 };
@@ -2159,8 +2162,12 @@ export class World {
     }
     player.selfChanged = true;
     this.grant(player, 'first_upgrade');
-    // Everyone needs it: nameplates show the level, and Speed changes how long this player's swing lasts.
-    for (const other of this.players) this.hooks.send(other, { t: 'info', player: player.info });
+    // Visible viewers need new stats immediately; a later arrival gets fresh info in its join.
+    for (const other of this.players) {
+      if (other === player || this.visiblePlayers.get(other)?.has(player.id)) {
+        this.hooks.send(other, { t: 'info', player: player.info });
+      }
+    }
     this.hooks.send(player, { t: 'upgraded', stat });
   }
 
@@ -2292,11 +2299,20 @@ export class World {
     return this.events.filter((event) => event.tick === this.tickNumber).map((event) => JSON.parse(event.text) as GameEvent);
   }
 
-  /** Call before a round of snapshotFor: what's the same for everyone is built only once. */
+  /** Establish a new connection's visible roster for its welcome message. */
+  initialVisiblePlayers(player: WorldPlayer): WorldPlayer[] {
+    this.playerInterest.rebuild(this.players);
+    const nearby = this.playerInterest.nearby(player, new Map());
+    this.visiblePlayers.set(player, new Map(nearby.map((other) => [other.id, other])));
+    return nearby;
+  }
+
+  /** Pack each player once per tick; each viewer selects from the spatial grid. */
   beginSnapshots(): void {
     this.snapshotStamp += 1;
-    const list = this.players.map((player) => packSnapshot(player.id, player.state));
-    this.snapshotList = JSON.stringify(list);
+    this.playerInterest.rebuild(this.players);
+    this.packedPlayers.clear();
+    for (const player of this.players) this.packedPlayers.set(player.id, JSON.stringify(packSnapshot(player.id, player.state)));
     this.bossBar = '';
     this.bossTimer = '';
     const boss = this.arena.boss;
@@ -2334,7 +2350,20 @@ export class World {
 
   snapshotFor(player: WorldPlayer): string {
     const { state } = player;
-    let text = `{"t":"s","a":${player.lastSeq},"p":${this.snapshotList},"c":[${this.nearbyCreatures(state)}]`;
+    const previous = this.visiblePlayers.get(player) ?? new Map([[player.id, player]]);
+    const nearby = this.playerInterest.nearby(player, previous);
+    const current = new Map(nearby.map((other) => [other.id, other]));
+    // Ordered on the same socket before its snapshot: clients know every newly visible avatar
+    // before receiving movement, and discard interpolation history when an avatar leaves range.
+    for (const other of nearby) {
+      if (!previous.has(other.id)) this.hooks.send(player, { t: 'join', player: other.info });
+    }
+    for (const id of previous.keys()) {
+      if (!current.has(id)) this.hooks.send(player, { t: 'leave', id });
+    }
+    this.visiblePlayers.set(player, current);
+    const packed = nearby.map((other) => this.packedPlayers.get(other.id)!).join(',');
+    let text = `{"t":"s","a":${player.lastSeq},"p":[${packed}],"c":[${this.nearbyCreatures(state)}]`;
     const events = this.eventsFor(player);
     if (events.length > 0) text += `,"e":[${events.join(',')}]`;
     if (this.bossBar !== '' && this.arena.isFighter(player)) text += this.bossBar;
