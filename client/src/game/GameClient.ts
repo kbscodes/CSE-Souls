@@ -8,7 +8,7 @@ import { findGrace, GRACE_REST_RANGE, TRAVEL_BLOCK_TEXT, travelBlock, type Trave
 import { BOSS_GRACE_ID, FOG_GATE } from '../../../shared/layout';
 import { MAP } from '../../../shared/mapData';
 import type { MapGrace } from '../../../shared/mapTypes';
-import type { BossSnapshot, CreatureSnapshot, GameEvent, PlayerInfo, RefusalReason } from '../../../shared/protocol';
+import type { BossSnapshot, CreatureSnapshot, DuelAction, DuelStatus, GameEvent, PlayerInfo, RefusalReason } from '../../../shared/protocol';
 import { DRINK_HEAL_TIME, HEAVY_CHARGING, HEAVY_NONE, JUMP_SECONDS, animationFor, deriveStats, isWindingUp, jumpHeight, type AnimationId, type Derived } from '../../../shared/sim';
 import { getSettings, outputScaleFor, SHAKE_SCALE, subscribeSettings, updateSettings, type Settings } from '../settings';
 import { bossMusic, sound, type FootSurface, type GameSfxName, type ImpactKind, type LoopHandle } from '../sound';
@@ -238,6 +238,8 @@ const ACHIEVEMENT_NAMES: Record<string, string> = {
 
 /** The server only ever sends one of these fixed words, so no text from the network reaches the screen here. */
 const REFUSAL_TEXT: Record<RefusalReason, string> = {
+  duel_unavailable: 'Both players must be standing and available to duel.',
+  duel_in_progress: 'Finish or forfeit your duel first.',
   enemies_near: 'Enemies are too close to rest there.',
   interrupted: 'Something disturbed your rest.',
   grace_full: 'Every seat at that Binary Grace is taken.',
@@ -260,6 +262,7 @@ export interface MapView {
 }
 
 export interface HudState {
+  opponents: Pick<PlayerInfo, 'id' | 'username'>[];
   health: number;
   maxHealth: number;
   magic: number;
@@ -363,6 +366,7 @@ interface AvatarCritical {
 export interface GameCallbacks {
   onStatus: (status: ConnectionStatus) => void;
   onHud: (hud: HudState) => void;
+  onDuel?: (status: DuelStatus) => void;
   onPointerLock: (locked: boolean) => void;
   /** pulse is true when dust just arrived, so the counter can react. */
   onBinaryDust: (amount: number, pulse: boolean) => void;
@@ -702,6 +706,7 @@ export class GameClient {
       onInfo: (player) => this.onInfo(player),
       onUpgraded: (stat) => this.onUpgraded(stat),
       onRefused: (reason) => this.onRefused(reason),
+      onDuel: (status) => this.callbacks.onDuel?.(status),
     });
 
     this.resizeObserver = new ResizeObserver(() => this.resize());
@@ -783,6 +788,10 @@ export class GameClient {
 
   travelTo(grace: number): void {
     this.connection.send({ t: 'travel', grace });
+  }
+
+  duel(action: DuelAction): void {
+    this.connection.send(action);
   }
 
   mapView(): MapView {
@@ -1904,9 +1913,10 @@ export class GameClient {
       case 'swing':
         // A swing that hit nothing. Its trail, sound and wind already played from the animation.
         break;
+      case 'duelHit':
       case 'bite': {
         const position = { x: event.x, y: EFFECT_HEIGHT, z: event.z };
-        const creatureYaw = this.creatures.yawOf(event.c) ?? 0;
+        const creatureYaw = event.k === 'duelHit' ? event.yaw : (this.creatures.yawOf(event.c) ?? 0);
         this.fx.hit(position, creatureYaw, 'blade', {});
         const victim = this.avatars.get(event.v);
         if (victim) this.flashAvatar(victim);
@@ -2576,6 +2586,7 @@ export class GameClient {
           maxStamina: derived.maxStamina,
           potions: state.potions,
           online: players.size,
+          opponents: [...players.values()].map(({ info }) => info).filter(({ id }) => id !== this.connection.myId),
           ping: Math.round(pingMs),
           names: [...players.values()].map((player) => player.info.username),
           deadSeconds: state.deadTime,

@@ -84,6 +84,8 @@ import {
   FLAG_RUN,
   flagsValid,
   packSnapshot,
+  type DuelAction,
+  type DuelStatus,
   type GameEvent,
   type PlayerInfo,
   type RefusalReason,
@@ -214,7 +216,7 @@ export function parseInput(raw: unknown): ServerInput | null {
 }
 
 /** Something a player asked for that isn't movement. Everything is checked again when it's carried out. */
-export type PlayerAction = { t: 'upgrade'; stat: StatKey } | { t: 'travel'; grace: number } | { t: 'stand' } | { t: 'aim'; c: number };
+export type PlayerAction = DuelAction | { t: 'upgrade'; stat: StatKey } | { t: 'travel'; grace: number } | { t: 'stand' } | { t: 'aim'; c: number };
 
 /** Null for anything that isn't exactly one of these. Only the fixed fields are read. */
 export function parseAction(raw: unknown): PlayerAction | null {
@@ -226,7 +228,12 @@ export function parseAction(raw: unknown): PlayerAction | null {
     return null;
   }
   if (typeof message !== 'object' || message === null || Array.isArray(message)) return null;
-  const { t, stat, grace, c } = message as { t?: unknown; stat?: unknown; grace?: unknown; c?: unknown };
+  const { t, stat, grace, c, player, id, accept } = message as Record<string, unknown>;
+  if (t === 'challenge') return typeof player === 'number' && Number.isSafeInteger(player) && player > 0 ? { t, player } : null;
+  if ((t === 'duelReply' || t === 'duelCancel') && typeof id === 'number' && Number.isSafeInteger(id) && id > 0) {
+    if (t === 'duelCancel') return { t, id };
+    if (typeof accept === 'boolean') return { t, id, accept };
+  }
   if (t === 'upgrade') return isStatKey(stat) ? { t, stat } : null;
   if (t === 'travel') return Number.isSafeInteger(grace) && (grace as number) > 0 ? { t, grace: grace as number } : null;
   if (t === 'stand') return { t };
@@ -358,7 +365,19 @@ export function withLoadTestCreatures(config: WorldConfig, total: number): World
   return { ...config, camps };
 }
 
+interface Duel {
+  id: number;
+  challenger: WorldPlayer;
+  recipient: WorldPlayer;
+  expires: number;
+  active: boolean;
+}
+
+const DUEL_CHALLENGE_SECONDS = 30;
+
 interface Projectile {
+  duel?: Duel;
+  cutOpponent?: boolean;
   id: number;
   owner: WorldPlayer;
   x: number;
@@ -385,6 +404,7 @@ interface Projectile {
 }
 
 interface Meteor {
+  duel?: Duel;
   id: number;
   owner: WorldPlayer;
   x: number;
@@ -398,7 +418,7 @@ interface Meteor {
 
 /**
  * A boss projectile: a Bit Bolt, a Fork Bomb orb or one of its shards. Only ever hurts fighters, so it's kept apart
- * from players' shots, which only hurt creatures. Its numbers are copied in at launch, already scaled.
+ * from players' shots. Its numbers are copied in at launch, already scaled.
  */
 interface BossShot {
   id: number;
@@ -451,6 +471,8 @@ export class World {
 
   private random: () => number;
   private nextPlayerId = 1;
+  private nextDuelId = 1;
+  private duels = new Map<WorldPlayer, Duel>();
   private nextProjectileId = 1;
   private events: QueuedEvent[] = [];
   private eventCount = 0;
@@ -562,6 +584,8 @@ export class World {
 
   removePlayer(player: WorldPlayer): void {
     player.gone = true;
+    const duel = this.duels.get(player);
+    if (duel) this.endDuel(duel, 'disconnected');
     const index = this.players.indexOf(player);
     if (index >= 0) this.players.splice(index, 1);
   }
@@ -577,6 +601,8 @@ export class World {
     this.time += TICK_DT;
     this.tickNumber += 1;
     for (const player of this.players) {
+      const duel = this.duels.get(player);
+      if (duel && !duel.active && this.time >= duel.expires) this.endDuel(duel, 'expired');
       this.runPlayer(player);
       if (this.tickNumber % DISCOVER_CHECK_TICKS === 0) this.discoverNearby(player);
       if (this.tickNumber % DANGER_CHECK_TICKS === 0) this.checkRestDanger(player);
@@ -588,6 +614,8 @@ export class World {
     // Who is in the boss fight, from where everyone ended up this tick. It also sets everyone's arena bits.
     this.arena.step();
     for (const player of this.players) {
+      const duel = this.duels.get(player);
+      if (duel && (player.state.fogTime > 0 || this.arena.isFighter(player))) this.endDuel(duel, 'cancelled');
       if (!player.selfChanged) continue;
       player.selfChanged = false;
       this.hooks.send(player, { t: 'self', dust: player.dust, kills: player.enemies + player.animals });
@@ -789,6 +817,8 @@ export class World {
     state.criticalTime = 0;
     state.pullTime = 0;
     player.critTarget = null;
+    const duel = this.duels.get(player);
+    if (duel) this.endDuel(duel, 'cancelled', duel.active ? player : undefined);
     this.hooks.credit(player, { deaths: 1 });
     this.emit({ k: 'death', v: player.id }, state.x, state.z, player.id);
   }
@@ -813,15 +843,22 @@ export class World {
     move: BossMoveId | -1,
     knock = 1,
   ): boolean {
+    const { state } = player;
+    const event: GameEvent =
+      move < 0
+        ? { k: 'bite', c: creature.id, v: player.id, x: round2(state.x), z: round2(state.z), dmg: damage }
+        : { k: 'bossDmg', c: creature.id, m: move, v: player.id, dmg: damage };
+    return this.damagePlayer(player, damage, fromX, fromZ, creature.yaw, event, knock);
+  }
+
+  private damagePlayer(
+    player: WorldPlayer, damage: number, fromX: number, fromZ: number, yaw: number, event: GameEvent, knock = 1,
+  ): boolean {
     const { state, derived } = player;
     if (state.deadTime > 0 || isInvulnerable(state, derived)) return false;
     // A blow always stands you up. The menu closes with it, on the player's own screen.
     if (state.resting > 0) this.interruptRest(player);
     state.health = Math.max(0, state.health - damage);
-    const event: GameEvent =
-      move < 0
-        ? { k: 'bite', c: creature.id, v: player.id, x: round2(state.x), z: round2(state.z), dmg: damage }
-        : { k: 'bossDmg', c: creature.id, m: move, v: player.id, dmg: damage };
     this.emit(event, state.x, state.z, player.id);
     if (state.health <= 0) {
       this.kill(player);
@@ -832,8 +869,8 @@ export class World {
     const distance = Math.sqrt(dx * dx + dz * dz);
     // Never trust a knock that isn't a sane number: it would fling the player through the map.
     const scale = Number.isFinite(knock) && knock > 0 ? Math.min(knock, 4) : 1;
-    state.knockX = (distance > 0 ? dx / distance : Math.sin(creature.yaw)) * scale;
-    state.knockZ = (distance > 0 ? dz / distance : Math.cos(creature.yaw)) * scale;
+    state.knockX = (distance > 0 ? dx / distance : Math.sin(yaw)) * scale;
+    state.knockZ = (distance > 0 ? dz / distance : Math.cos(yaw)) * scale;
     state.staggerTime = STAGGER_SECONDS;
     // Being knocked off balance interrupts a swing, a heavy or a roll already under way.
     state.attackTime = 0;
@@ -947,7 +984,11 @@ export class World {
         swung?.add(creature);
         hits += 1;
       }
-      if (hits === 0) {
+      const target = this.duelTarget(player, this.activeDuel(player));
+      const cutOpponent = target !== undefined &&
+        inMeleeArc(target.state.x - state.x, target.state.z - state.z, state.yaw, melee, PLAYER_RADIUS) &&
+        this.hitOpponent(target, player.damage, state.x, state.z);
+      if (hits === 0 && !cutOpponent) {
         this.emit(
           { k: 'swing', by: player.id, x: round2(state.x), z: round2(state.z), yaw: round2(state.yaw), style: player.styleIndex },
           state.x,
@@ -955,7 +996,7 @@ export class World {
           player.id,
         );
       }
-      if (weapon.crescent) this.launchCrescent(player, weapon.crescent, swung);
+      if (weapon.crescent) this.launchCrescent(player, weapon.crescent, swung, cutOpponent);
     } else if (weapon.meteor) {
       this.castMeteor(player, weapon.meteor);
     } else if (weapon.projectile) {
@@ -972,6 +1013,7 @@ export class World {
     this.projectiles.push({
       id,
       owner: player,
+      duel: this.activeDuel(player),
       x: state.x,
       z: state.z,
       dirX: Math.sin(state.yaw),
@@ -1008,12 +1050,13 @@ export class World {
     );
   }
 
-  private launchCrescent(player: WorldPlayer, shape: CrescentShape, swung: Set<Creature> | null): void {
+  private launchCrescent(player: WorldPlayer, shape: CrescentShape, swung: Set<Creature> | null, cutOpponent: boolean): void {
     const { state } = player;
     const id = this.nextProjectileId++;
     this.projectiles.push({
       id,
       owner: player,
+      duel: this.activeDuel(player),
       x: state.x,
       z: state.z,
       dirX: Math.sin(state.yaw),
@@ -1027,6 +1070,7 @@ export class World {
       turnPerTick: 0,
       crescent: shape,
       cut: swung ?? new Set<Creature>(),
+      cutOpponent,
       hits: 0,
       heavy: -1,
       full: false,
@@ -1123,6 +1167,7 @@ export class World {
     const centreX = spot.x;
     const centreZ = spot.z;
     const radius = charged(heavy.radius, heavy.chargedRadius, share);
+    this.hitOpponentInArea(this.duelTarget(player, this.activeDuel(player)), damage, centreX, centreZ, radius);
     const max = chargedCount(heavy.maxTargets, heavy.chargedMaxTargets, share);
     const targets = this.scratch;
     const distances = this.scratchDistance;
@@ -1167,6 +1212,7 @@ export class World {
     this.projectiles.push({
       id,
       owner: player,
+      duel: this.activeDuel(player),
       x: state.x,
       z: state.z,
       dirX: Math.sin(state.yaw),
@@ -1235,6 +1281,10 @@ export class World {
     const dirX = Math.sin(state.yaw);
     const dirZ = Math.cos(state.yaw);
     const halfWidth = charged(heavy.width, heavy.chargedWidth, share) / 2;
+    const opponent = this.duelTarget(player, this.activeDuel(player));
+    if (opponent) {
+      this.hitOpponentInBand(opponent, damage, state.x, state.z, dirX, dirZ, clear, halfWidth);
+    }
     const max = chargedCount(heavy.maxTargets, heavy.chargedMaxTargets, share);
     const targets = this.scratch;
     const distances = this.scratchDistance;
@@ -1305,6 +1355,7 @@ export class World {
       this.projectiles.push({
         id,
         owner: player,
+        duel: this.activeDuel(player),
         x: state.x,
         z: state.z,
         dirX: Math.sin(yaw),
@@ -1345,7 +1396,10 @@ export class World {
   private castMeteor(player: WorldPlayer, shape: MeteorShape): void {
     const { state } = player;
     // It comes from above, so a tree between you and the target doesn't stop you aiming at it.
-    const target = this.aimTarget(player, shape.coneDegrees, shape.castRange, false);
+    const opponent = this.duelTarget(player, this.activeDuel(player));
+    const target = opponent && inMeleeArc(opponent.state.x - state.x, opponent.state.z - state.z, state.yaw,
+      { reach: shape.castRange, arcDegrees: shape.coneDegrees, maxTargets: 1 }, PLAYER_RADIUS)
+      ? opponent.state : this.aimTarget(player, shape.coneDegrees, shape.castRange, false);
     const spot = target
       ? { x: target.x, z: target.z }
       : { x: state.x + Math.sin(state.yaw) * shape.aheadDistance, z: state.z + Math.cos(state.yaw) * shape.aheadDistance };
@@ -1354,6 +1408,7 @@ export class World {
     this.meteors.push({
       id,
       owner: player,
+      duel: this.activeDuel(player),
       x: spot.x,
       z: spot.z,
       landsAtTick: this.tickNumber + Math.max(1, Math.round(shape.delaySeconds / TICK_DT)),
@@ -1437,6 +1492,7 @@ export class World {
       meteor.z,
       owner.id,
     );
+    this.hitOpponentInArea(this.duelTarget(owner, meteor.duel), meteor.damage, meteor.x, meteor.z, shape.radius);
     const targets = this.scratch;
     const distances = this.scratchDistance;
     targets.length = 0;
@@ -1502,6 +1558,25 @@ export class World {
         reach = along;
       }
     }
+    const opponent = this.duelTarget(shot.owner, shot.duel);
+    let duelStrike: WorldPlayer | undefined;
+    if (opponent && !isInvulnerable(opponent.state, opponent.derived)) {
+      const toX = opponent.state.x - shot.x;
+      const toZ = opponent.state.z - shot.z;
+      const along = Math.max(0, Math.min(travel, toX * shot.dirX + toZ * shot.dirZ));
+      const offX = toX - shot.dirX * along;
+      const offZ = toZ - shot.dirZ * along;
+      const limit = PLAYER_RADIUS + PROJECTILE_RADIUS;
+      const x = shot.x + shot.dirX * along;
+      const z = shot.z + shot.dirZ * along;
+      if ((!struck || along <= reach) && offX * offX + offZ * offZ <= limit * limit &&
+        !segmentBlocked(x, z, opponent.state.x, opponent.state.z) &&
+        this.crossesMist(x, z, opponent.state.x, opponent.state.z) < 0) {
+        duelStrike = opponent;
+        struck = null;
+        reach = along;
+      }
+    }
     const endX = shot.x + shot.dirX * reach;
     const endZ = shot.z + shot.dirZ * reach;
     if (segmentBlocked(shot.x, shot.z, endX, endZ)) {
@@ -1520,8 +1595,8 @@ export class World {
     shot.x = endX;
     shot.z = endZ;
     shot.remaining -= reach;
-    if (struck) {
-      this.finishShot(shot, struck, true);
+    if (struck || duelStrike) {
+      this.finishShot(shot, struck, true, duelStrike);
       return true;
     }
     if (shot.remaining <= 1e-6) {
@@ -1576,6 +1651,10 @@ export class World {
       this.hitCreature(creature, shot.owner, shot.damage, shot.stagger, shot.styleIndex, shot.heavy, shot.full);
     }
 
+    const opponent = shot.cutOpponent ? undefined : this.duelTarget(shot.owner, shot.duel);
+    if (opponent) {
+      shot.cutOpponent = this.hitOpponentInBand(opponent, shot.damage, startX, startZ, shot.dirX, shot.dirZ, reach, shape.width / 2);
+    }
     if (blocked || shot.hits >= shape.maxTargets) {
       this.finishShot(shot, null, true);
       return true;
@@ -1605,8 +1684,12 @@ export class World {
     }
   }
 
-  private finishShot(shot: Projectile, struck: Creature | null, hit: boolean): void {
+  private finishShot(shot: Projectile, struck: Creature | null, hit: boolean, duelStrike?: WorldPlayer): void {
     const { owner, shape } = shot;
+    if (duelStrike) this.hitOpponent(duelStrike, shot.damage, shot.x, shot.z);
+    else if (hit && shape.splash > 0) {
+      this.hitOpponentInArea(this.duelTarget(owner, shot.duel), shot.damage, shot.x, shot.z, shape.splash);
+    }
     let hits = 0;
     if (struck) {
       this.hitCreature(struck, owner, shot.damage, shot.stagger, shot.styleIndex, shot.heavy, shot.full);
@@ -1948,6 +2031,114 @@ export class World {
     );
   }
 
+  /* Duels. Both seats point to one server-owned challenge, which also identifies delayed attacks. */
+
+  private duelPeer(duel: Duel, player: WorldPlayer): WorldPlayer {
+    return player === duel.challenger ? duel.recipient : duel.challenger;
+  }
+
+  private reportDuel(duel: Duel, player: WorldPlayer, phase: DuelStatus['phase']): void {
+    if (!player.gone) {
+      this.hooks.send(player, { t: 'duel', id: duel.id, opponent: this.duelPeer(duel, player).info.username, phase });
+    }
+  }
+
+  private endDuel(duel: Duel, phase: DuelStatus['phase'], loser?: WorldPlayer): void {
+    for (const player of [duel.challenger, duel.recipient]) {
+      this.duels.delete(player);
+      this.reportDuel(duel, player, loser ? (loser === player ? 'lost' : 'won') : phase);
+    }
+  }
+
+  private duelEligible(player: WorldPlayer): boolean {
+    const { state } = player;
+    return !player.gone && state.deadTime <= 0 && state.health > 0 && state.resting === 0 &&
+      state.fogTime <= 0 && !this.arena.isFighter(player);
+  }
+
+  private canChallenge(a: WorldPlayer, b: WorldPlayer): boolean {
+    return a !== b && this.duelEligible(a) && this.duelEligible(b);
+  }
+
+  private handleDuelAction(player: WorldPlayer, action: DuelAction): void {
+    const duel = this.duels.get(player);
+    if (action.t === 'challenge') {
+      const recipient = this.players.find((other) => other.id === action.player);
+      if (!recipient || duel || this.duels.has(recipient) || !this.canChallenge(player, recipient)) {
+        this.refuse(player, 'duel_unavailable');
+        return;
+      }
+      const challenge: Duel = {
+        id: this.nextDuelId++, challenger: player, recipient, expires: this.time + DUEL_CHALLENGE_SECONDS, active: false,
+      };
+      this.duels.set(player, challenge);
+      this.duels.set(recipient, challenge);
+      this.reportDuel(challenge, player, 'outgoing');
+      this.reportDuel(challenge, recipient, 'incoming');
+      return;
+    }
+    if (!duel || duel.id !== action.id) return;
+    if (action.t === 'duelCancel') {
+      this.endDuel(duel, 'cancelled', duel.active ? player : undefined);
+      return;
+    }
+    if (duel.active || duel.recipient !== player) return;
+    if (!action.accept) {
+      this.endDuel(duel, 'declined');
+      return;
+    }
+    if (!this.canChallenge(duel.challenger, player) || this.isBusy(duel.challenger) || this.isBusy(player)) {
+      this.refuse(player, 'duel_unavailable');
+      return;
+    }
+    duel.active = true;
+    this.reportDuel(duel, duel.challenger, 'active');
+    this.reportDuel(duel, player, 'active');
+  }
+
+  private activeDuel(player: WorldPlayer): Duel | undefined {
+    const duel = this.duels.get(player);
+    return duel?.active ? duel : undefined;
+  }
+
+  private duelTarget(owner: WorldPlayer, duel: Duel | undefined): WorldPlayer | undefined {
+    if (!duel || this.activeDuel(owner) !== duel || !this.duelEligible(owner)) return;
+    const target = this.duelPeer(duel, owner);
+    if (this.activeDuel(target) === duel && this.duelEligible(target) &&
+      this.crossesMist(owner.state.x, owner.state.z, target.state.x, target.state.z) < 0) return target;
+  }
+
+  private hitOpponent(
+    target: WorldPlayer, damage: number, x: number, z: number,
+  ): boolean {
+    const { state } = target;
+    if (segmentBlocked(x, z, state.x, state.z) || this.crossesMist(x, z, state.x, state.z) >= 0) return false;
+    const yaw = Math.atan2(state.x - x, state.z - z);
+    return this.damagePlayer(target, damage, x, z, yaw, {
+      k: 'duelHit', v: target.id, x: round2(state.x), z: round2(state.z), yaw: round2(yaw), dmg: damage,
+    });
+  }
+
+  private hitOpponentInBand(
+    target: WorldPlayer, damage: number, x: number, z: number, dirX: number, dirZ: number, reach: number, halfWidth: number,
+  ): boolean {
+    const dx = target.state.x - x;
+    const dz = target.state.z - z;
+    const along = dx * dirX + dz * dirZ;
+    if (along < -PLAYER_RADIUS || along > reach + PLAYER_RADIUS ||
+      Math.abs(dx * dirZ - dz * dirX) > halfWidth + PLAYER_RADIUS) return false;
+    const nearest = Math.max(0, Math.min(along, reach));
+    return this.hitOpponent(target, damage, x + nearest * dirX, z + nearest * dirZ);
+  }
+
+  private hitOpponentInArea(
+    target: WorldPlayer | undefined, damage: number, x: number, z: number, radius: number,
+  ): void {
+    if (target && Math.hypot(target.state.x - x, target.state.z - z) <= radius + PLAYER_RADIUS) {
+      this.hitOpponent(target, damage, x, z);
+    }
+  }
+
   /* Binary Graces. */
 
   /**
@@ -1956,6 +2147,10 @@ export class World {
    */
   handleAction(player: WorldPlayer, action: PlayerAction): void {
     if (!this.takeActionToken(player, action.t === 'aim' ? AIM_ACTION_COST : 1)) return;
+    if (action.t === 'challenge' || action.t === 'duelReply' || action.t === 'duelCancel') {
+      this.handleDuelAction(player, action);
+      return;
+    }
     if (action.t === 'aim') {
       player.aimCreature = action.c;
       return;
@@ -2015,6 +2210,10 @@ export class World {
     if (state.resting > 0 || this.isBusy(player)) return;
     const grace = this.graceInReach(state);
     if (!grace) return;
+    if (this.activeDuel(player)) {
+      this.refuse(player, 'duel_in_progress');
+      return;
+    }
     // Sitting down writes a save, so rest, stand, rest can't be repeated faster than this.
     if (this.time < player.restReadyAt) {
       this.refuseTooSoon(player);
@@ -2170,6 +2369,10 @@ export class World {
    */
   private tryTravel(player: WorldPlayer, id: number): void {
     const { state } = player;
+    if (this.activeDuel(player)) {
+      this.refuse(player, 'duel_in_progress');
+      return;
+    }
     if (this.arena.isFighter(player)) {
       this.refuse(player, 'in_fight');
       return;

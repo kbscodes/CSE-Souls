@@ -226,11 +226,175 @@ function swingUntilHit(staged: Staged, player: WorldPlayer, yaw = 0): { events: 
   staged.world.queueInput(player, input({ attack: true, yaw }));
   for (let ticks = 1; ticks < 90; ticks += 1) {
     const events = staged.tick();
-    if (events.some((event) => event.k === 'hit' || event.k === 'swing' || event.k === 'shot' || event.k === 'meteor')) return { events, ticks };
+    if (events.some((event) => event.k === 'hit' || event.k === 'duelHit' || event.k === 'swing' || event.k === 'shot' || event.k === 'meteor')) return { events, ticks };
     staged.world.queueInput(player, input({ yaw }));
   }
   throw new Error('the swing never landed');
 }
+
+function duelPhase(staged: Staged, player: WorldPlayer, phase: Extract<ServerMessage, { t: 'duel' }>['phase']): number {
+  const message = staged.sent.findLast((entry) => entry.player === player && entry.message.t === 'duel')?.message;
+  assert.ok(message?.t === 'duel');
+  assert.equal(message.phase, phase);
+  return message.id;
+}
+
+function challenge(staged: Staged, challenger: WorldPlayer, recipient: WorldPlayer): number {
+  staged.world.handleAction(challenger, { t: 'challenge', player: recipient.id });
+  return duelPhase(staged, recipient, 'incoming');
+}
+
+describe('player duels', () => {
+  it('validates challenge messages and ignores submitted damage', () => {
+    assert.equal(parseAction('{"t":"challenge","player":0}'), null);
+    assert.equal(parseAction('{"t":"duelReply","id":1,"accept":"yes"}'), null);
+    assert.equal(parseAction('{"t":"duelCancel","id":1.5}'), null);
+    assert.deepEqual(parseAction('{"t":"challenge","player":2,"damage":999}'), { t: 'challenge', player: 2 });
+  });
+
+  it('allows only the recipient to accept and only the duel pair to deal damage, then ends on death', () => {
+    const staged = stage();
+    const { world } = staged;
+    const a = staged.join('duelist');
+    const b = staged.join('juggernaut');
+    const bystander = staged.join('ranger');
+    staged.moveTo(b, 0, 2);
+    staged.moveTo(bystander, 1, 2);
+
+    assert.equal(ofKind(swingUntilHit(staged, a).events, 'duelHit').length, 0);
+    assert.equal(b.state.health, b.derived.maxHealth);
+    staged.tick(TICK_RATE);
+
+    const id = challenge(staged, a, b);
+    world.handleAction(a, { t: 'duelReply', id, accept: true });
+    world.handleAction(bystander, { t: 'duelReply', id, accept: true });
+    duelPhase(staged, a, 'outgoing');
+    world.handleAction(b, { t: 'duelReply', id, accept: true });
+    duelPhase(staged, a, 'active');
+
+    const hits = ofKind(swingUntilHit(staged, b, Math.PI).events, 'duelHit');
+    assert.deepEqual(hits.map(({ v, dmg }) => [v, dmg]), [[a.id, b.damage]]);
+    assert.equal(a.state.health, a.derived.maxHealth - b.damage);
+    assert.equal(bystander.state.health, bystander.derived.maxHealth);
+
+    staged.tick(TICK_RATE * 2);
+    staged.moveTo(a, 0, 0);
+    b.state.health = 1;
+    assert.deepEqual(ofKind(swingUntilHit(staged, a).events, 'duelHit').map(({ v }) => v), [b.id]);
+    assert.ok(b.state.deadTime > 0);
+    duelPhase(staged, a, 'won');
+    duelPhase(staged, b, 'lost');
+    assert.ok(staged.credits.some(({ player, delta }) => player === b && delta.deaths === 1));
+    staged.tick(Math.ceil((RESPAWN_SECONDS + 1) * TICK_RATE));
+    staged.moveTo(b, 0, 2);
+    assert.equal(ofKind(swingUntilHit(staged, a).events, 'duelHit').length, 0);
+  });
+
+  it('cleans up declines, cancellations, expiration and disconnects, and rejects stale replies', () => {
+    const staged = stage();
+    const { world } = staged;
+    const a = staged.join('duelist');
+    const b = staged.join('ranger');
+    const first = challenge(staged, a, b);
+    world.handleAction(b, { t: 'duelReply', id: first, accept: false });
+    duelPhase(staged, a, 'declined');
+    const second = challenge(staged, a, b);
+    world.handleAction(b, { t: 'duelReply', id: first, accept: true });
+    duelPhase(staged, a, 'outgoing');
+    world.handleAction(a, { t: 'duelCancel', id: second });
+    duelPhase(staged, b, 'cancelled');
+    challenge(staged, a, b);
+    staged.tick(31 * TICK_RATE);
+    duelPhase(staged, a, 'expired');
+    const last = challenge(staged, a, b);
+    world.handleAction(b, { t: 'duelReply', id: last, accept: true });
+    world.removePlayer(b);
+    duelPhase(staged, a, 'disconnected');
+    challenge(staged, a, staged.join('juggernaut'));
+  });
+
+  it('uses the existing heavy attack for each class and hits the opponent only once', () => {
+    for (const classId of ['juggernaut', 'duelist', 'arcanist', 'ranger'] as const) {
+      const staged = stage();
+      const a = staged.join(classId);
+      const b = staged.join('juggernaut');
+      staged.moveTo(b, 0, 3);
+      const id = challenge(staged, a, b);
+      staged.world.handleAction(b, { t: 'duelReply', id, accept: true });
+      staged.world.queueInput(a, input({ heavy: true }));
+      const events = staged.tick(TICK_RATE * 3);
+      assert.equal(ofKind(events, 'heavy').length, 1, classId);
+      assert.deepEqual(ofKind(events, 'duelHit').map(({ v }) => v), [b.id], classId);
+    }
+  });
+
+  it('honors dodge invulnerability during a duel', () => {
+    const staged = stage();
+    const a = staged.join('duelist');
+    const b = staged.join('juggernaut');
+    staged.moveTo(b, 0, 2);
+    const id = challenge(staged, a, b);
+    staged.world.handleAction(b, { t: 'duelReply', id, accept: true });
+    const hitStep = stepsToHit('duelist', 0);
+    for (let step = 1; step < hitStep; step += 1) {
+      staged.world.queueInput(a, input({ attack: step === 1 }));
+      staged.tick();
+    }
+    b.state.dodgeTime = DODGE_SECONDS;
+    assert.ok(isInvulnerable(b.state, b.derived));
+    staged.world.queueInput(a, input());
+    const events = staged.tick();
+    assert.equal(ofKind(events, 'swing').length, 1);
+    assert.equal(ofKind(events, 'duelHit').length, 0);
+    assert.equal(b.state.health, b.derived.maxHealth);
+  });
+
+  it('stops arrows at walls between duelists', (t) => {
+    const wall = roundWall((x, z, r, dx, dz) => {
+      const gap = r + 1;
+      return isClear(x - dx * gap, z - dz * gap) && isClear(x + dx * gap, z + dz * gap) &&
+        segmentBlocked(x - dx * gap, z - dz * gap, x + dx * gap, z + dz * gap);
+    });
+    if (!wall) return t.skip('this map has no small round collider to stand behind');
+    const staged = stage();
+    const a = staged.join('ranger');
+    const b = staged.join('juggernaut');
+    const gap = wall.r + 1;
+    a.state.x = wall.x - wall.dx * gap;
+    a.state.z = wall.z - wall.dz * gap;
+    b.state.x = wall.x + wall.dx * gap;
+    b.state.z = wall.z + wall.dz * gap;
+    const id = challenge(staged, a, b);
+    staged.world.handleAction(b, { t: 'duelReply', id, accept: true });
+    swingUntilHit(staged, a, Math.atan2(wall.dx, wall.dz));
+    assert.equal(ofKind(staged.tick(TICK_RATE), 'duelHit').length, 0);
+    assert.equal(b.state.health, b.derived.maxHealth);
+  });
+
+  it('lands arrows and meteors only when fired during the same active duel', () => {
+    for (const classId of ['ranger', 'arcanist'] as const) {
+      const staged = stage();
+      const { world } = staged;
+      const a = staged.join(classId);
+      const b = staged.join('juggernaut');
+      staged.moveTo(b, 0, 19);
+      const id = challenge(staged, a, b);
+      world.handleAction(b, { t: 'duelReply', id, accept: true });
+      swingUntilHit(staged, a);
+      world.handleAction(b, { t: 'duelCancel', id });
+      const next = challenge(staged, a, b);
+      // Clear the spent attack so the next duel starts while the old projectile is still in flight.
+      a.state.attackTime = 0;
+      world.handleAction(b, { t: 'duelReply', id: next, accept: true });
+      duelPhase(staged, a, 'active');
+      staged.tick(TICK_RATE * 2);
+      assert.equal(b.state.health, b.derived.maxHealth);
+      swingUntilHit(staged, a);
+      const hits = ofKind(staged.tick(TICK_RATE * 2), 'duelHit');
+      assert.deepEqual(hits.map(({ v, dmg }) => [v, dmg]), [[b.id, a.damage]]);
+    }
+  });
+});
 
 /** How many one-per-tick steps pass before an attack reaches its hit moment. */
 function stepsToHit(classId: ClassId, variant: number): number {
@@ -378,7 +542,7 @@ describe('magic weapons', () => {
     for (let ticks = 1; ticks < 90; ticks += 1) {
       place(staged, spots);
       const events = staged.tick();
-      if (events.some((event) => event.k === 'hit' || event.k === 'swing' || event.k === 'shot' || event.k === 'meteor')) return { events };
+      if (events.some((event) => event.k === 'hit' || event.k === 'duelHit' || event.k === 'swing' || event.k === 'shot' || event.k === 'meteor')) return { events };
       staged.world.queueInput(player, input());
     }
     throw new Error('the swing never landed');
