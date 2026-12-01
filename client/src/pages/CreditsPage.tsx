@@ -45,11 +45,11 @@ export function CreditsPage() {
             </li>
           ))}
           <li>
-            The boss fight music is made from “Final Battle of the Dark Wizards” by Kevin MacLeod{' '}
+            The boss fight music for Hartlof The Bull is made from “Five Armies” by Kevin MacLeod{' '}
             (<External href="https://incompetech.com">incompetech.com</External>). Licensed under{' '}
             <External href="https://creativecommons.org/licenses/by/4.0/">Creative Commons: By Attribution 4.0</External>.
-            Edited and layered: cut into loops, split into three layers that fade in and out, with added drums, choir and
-            short pieces for the start, the stun and the win.
+            Edited and layered into loops for this game: cut into a 12-bar loop and split into layers, with added war
+            drums, snare, sub booms and a choir pad. The stun and victory pieces are made from scratch in code.
           </li>
         </ul>
 

@@ -25,10 +25,6 @@ html.pad-active:not(.pad-game) body:has(> .pad-hints-bar) .game__hud {
   bottom: 52px;
 }
 
-html.pad-active .grace-screen {
-  padding-bottom: 54px;
-}
-
 html.pad-active .map-screen {
   padding-bottom: 52px;
 }
@@ -38,7 +34,7 @@ html.pad-active .map-screen__card {
 }
 
 /* pages.css draws an outline for keyboard focus; on a controller the gold glow does that job. */
-html.pad-active :is(.game__menu-card, .grace-screen, .map-screen) :is(button, a, input, label, [data-pad-item]):focus {
+html.pad-active :is(.game__menu-card, .grace-screen, .map-screen, .game__settings-card) :is(button, a, input, label, [data-pad-item]):focus {
   outline: none;
 }
 
@@ -78,41 +74,6 @@ html.pad-active .game__keys dt {
   }
 }
 
-/* Each setting is a full-width row, so it is an easy target and the highlight frames its words too. */
-html.pad-active .game__settings {
-  gap: 6px;
-}
-
-html.pad-active .game__settings label {
-  min-height: 44px;
-  padding: 8px 14px;
-  gap: 12px;
-  background: rgba(201, 164, 92, 0.05);
-  box-shadow: inset 0 0 0 1px rgba(201, 164, 92, 0.18);
-  color: var(--text-2);
-  transition:
-    background-color 0.15s ease,
-    color 0.15s ease;
-}
-
-html.pad-active .game__settings input {
-  width: 20px;
-  height: 20px;
-  margin: 0;
-  flex: none;
-}
-
-html.pad-active .game__settings label:focus {
-  background: rgba(201, 164, 92, 0.16);
-  color: var(--gold-pale);
-}
-
-/* The rows are not links or buttons, so pad.css's scale-up would nudge the words. They glow instead. */
-html.pad-active .game__settings label:focus {
-  scale: 1;
-  animation: none;
-}
-
 /* The two links read as buttons on a controller, with room for the highlight. */
 html.pad-active .game__menu-links {
   gap: 12px;
@@ -149,26 +110,6 @@ html.pad-active :is(.game__prompt, .boss-hud__crit--ready) .input-glyph {
   width: 30px;
   height: 30px;
   filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.7));
-}
-
-
-/* The setting's state in words, at the end of its row. Only on a controller, where the row is the target. */
-.game__setting-state {
-  display: none;
-}
-
-html.pad-active .game__setting-state {
-  display: inline;
-  margin-left: auto;
-  font-family: var(--font-display);
-  font-size: 0.78rem;
-  letter-spacing: 0.14em;
-  text-transform: uppercase;
-  color: var(--text-3, #8b8170);
-}
-
-html.pad-active .game__settings label.is-on .game__setting-state {
-  color: var(--gold-bright);
 }
 
 /* The stopped-game message carries a way back to the site. */

@@ -178,6 +178,20 @@ function setHex(target: THREE.Vector3 | THREE.Vector4, hex: number): void {
   target.z = (hex & 255) / 255;
 }
 
+/**
+ * The Effects setting "Impact frames" (client/src/settings.ts). Off, every play() anywhere does nothing, the
+ * critical hit's included: the game shows its hit-stop and shake alone. GameClient sets it from the settings.
+ */
+let impactFramesOn = true;
+
+export function setImpactFramesEnabled(on: boolean): void {
+  impactFramesOn = on;
+}
+
+export function impactFramesEnabled(): boolean {
+  return impactFramesOn;
+}
+
 /** psx.impact. play() starts a sequence, update(realSeconds) runs it, the renderer draws it. */
 export class ImpactSequencer {
   private frames: readonly ImpactFrame[] = REDUCED;
@@ -207,6 +221,7 @@ export class ImpactSequencer {
   }
 
   play(preset: ImpactPresetName | readonly ImpactFrame[], options?: ImpactPlayOptions): void {
+    if (!impactFramesOn) return;
     const named = typeof preset === 'string' ? IMPACT_PRESETS[preset] : null;
     const reduced = this.reducedMotion?.matches === true;
     this.frames = reduced ? REDUCED : named ? named.frames : (preset as readonly ImpactFrame[]);

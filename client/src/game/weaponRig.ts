@@ -128,6 +128,23 @@ const CLAVICLE_MAX_ANGLE = 0.42;
 
 const TRANSITION_SECONDS = 0.2;
 const ATTACK_TRANSITION_SECONDS = 0.1;
+/** Into a heavy from whatever was playing: a touch slower than an attack, since a heavy starts from a stance. */
+const HEAVY_TRANSITION_SECONDS = 0.12;
+/**
+ * A heavy reaching its hold key with no hold signalled waits this long for one, because another player's frames
+ * arrive late. If none comes, the release plays faster until it has made the time up.
+ */
+const HEAVY_HOLD_GRACE_SECONDS = 0.1;
+/** How much faster the release plays while it is making up the wait. 1 is double speed. */
+const HEAVY_CATCH_UP = 1;
+/** How much faster the windup plays when the rules are already holding at the hold point and the keys are behind. */
+const HEAVY_HURRY = 0.6;
+/** How quickly the shown charge follows the real one, per second. */
+const HEAVY_CHARGE_RATE = 10;
+/** How quickly the tremble comes and goes, per second. */
+const HEAVY_SHAKE_RATE = 9;
+/** The breath at the hold, as a share of the stance's. */
+const HEAVY_HOLD_BREATH = 0.8;
 /** Going back to the stance after an attack is a slow recovery, long enough for the feet to step home. */
 const RECOVER_TRANSITION_SECONDS = 0.36;
 /** Long enough for a raised weapon to drop in an arc into the run instead of snapping there. */
@@ -175,6 +192,7 @@ const FLASK_TIP = -1.95;
 const DRINK_WEAPON: ItemPose = { grip: [0.3, -0.36, 0.12], head: [0.25, 0.3, 0.92], edge: [0, -0.95, 0.3] };
 
 const X_AXIS = new THREE.Vector3(1, 0, 0);
+const EMPTY_MARKS: Readonly<Record<string, number>> = Object.freeze({ hold: 0.4, impact: 0.5 });
 
 const v1 = new THREE.Vector3();
 const v2 = new THREE.Vector3();
@@ -525,6 +543,45 @@ function sampleRoot(keys: readonly RootKey[], b: number, out: { forward: number;
   out.up = fromUp;
 }
 
+interface CompiledHeavy {
+  frames: Frame[];
+  holdAt: number;
+  impactAt: number;
+  /** Where the charge's lean stops fading, after the release has started: the key after the hold. */
+  fadeTo: number;
+  /** What a full charge adds to the hold key's channels, and turns its main item by. */
+  charged: Float32Array;
+  chargedTurn: THREE.Quaternion;
+  chargeShake: number;
+  marks: Record<string, number>;
+}
+
+/** The heavy's keys and its charge, or null for a weapon without one. */
+function compileHeavy(setup: WeaponSetup, idle: Frame): CompiledHeavy | null {
+  const heavy = setup.heavy;
+  if (!heavy || heavy.keys.length === 0) return null;
+  const keys = heavy.keys;
+  const frames = compileAttackKeys(keys, heavy.clip !== undefined, setup, idle);
+  const holdIndex = Math.max(0, keys.findIndex((key) => key.hold));
+  const holdAt = keys[holdIndex].at;
+  const impactAt = keys.find((key) => key.impact)?.at ?? holdAt;
+  const hold = frames[holdIndex];
+  const full = copyFrame(hold, makeFrame());
+  if (heavy.chargedPose) applyFields(full, heavy.chargedPose, setup.secondHand ?? 0);
+  const charged = new Float32Array(C.COUNT);
+  for (let i = 0; i < C.COUNT; i += 1) charged[i] = full.ch[i] - hold.ch[i];
+  return {
+    frames,
+    holdAt,
+    impactAt,
+    fadeTo: holdIndex + 1 < frames.length ? frames[holdIndex + 1].at : 1,
+    charged,
+    chargedTurn: full.main.clone().multiply(hold.main.clone().invert()),
+    chargeShake: heavy.chargeShake ?? 0,
+    marks: { ...heavy.marks, hold: holdAt, impact: impactAt },
+  };
+}
+
 interface CompiledSetup {
   idle: Frame;
   walk: Frame;
@@ -543,6 +600,7 @@ interface CompiledSetup {
   rest: Frame;
   attacks: CompiledAttack[];
   critical: CompiledCritical;
+  heavy: CompiledHeavy | null;
 }
 
 function clearBody(frame: Frame): Frame {
@@ -661,6 +719,7 @@ function compileSetup(setup: WeaponSetup): CompiledSetup {
       };
     }),
     critical: compileCritical(setup, idle),
+    heavy: compileHeavy(setup, idle),
   };
   compiledSetups.set(setup, compiled);
   return compiled;
@@ -988,6 +1047,16 @@ export interface WeaponRig {
   criticalTravel: number;
   /** The clip a critical plays under its keys, if any. */
   criticalClip: string | undefined;
+  /** Starts the heavy's keys from the beginning, under the 'heavy' animation id. */
+  startHeavy: () => void;
+  /** Whether the rules have the heavy charging at its hold point, and the share of a full charge (0 to 1). */
+  setHeavyHold: (holding: boolean, charge: number) => void;
+  /** From 0 to 1 through the heavy's keys during one (time held at the hold key doesn't count), and -1 otherwise. */
+  heavyPhase: () => number;
+  /** The heavy's named moments, as shares of its keys: at least 'hold' and 'impact'. */
+  heavyMarks: () => Readonly<Record<string, number>>;
+  /** The clip the heavy plays under its keys, if any. */
+  heavyClip: string | undefined;
   dispose: () => void;
 }
 
@@ -1227,6 +1296,7 @@ export function createWeaponRig(
   extraMaterial: (material: THREE.Material) => void,
   attackSeconds: number,
   drinkSeconds: number,
+  heavySeconds = 0,
 ): WeaponRig {
   model.updateWorldMatrix(true, true);
   const compiled = compileSetup(setup);
@@ -1388,6 +1458,22 @@ export function createWeaponRig(
     const t = Math.min(1, attackClock / playSeconds);
     return critical ? warpedAt(compiled.critical.warp, t) : t;
   };
+  // The heavy: its keys' clock as a share, and what the rules last said about its hold.
+  const heavyMoves = compiled.heavy;
+  let heavyOn = false;
+  let heavyT = 0;
+  let heavyHolding = false;
+  /** Whether a hold has been signalled at all this heavy, so a hold that has ended releases at once. */
+  let heavyHeld = false;
+  /** Waiting at the hold key, for a hold that may still be on its way. */
+  let heavyParked = false;
+  let heavyWaited = 0;
+  /** Seconds of waiting that no hold followed, to be made up during the release. */
+  let heavyLag = 0;
+  let heavyCharge = 0;
+  let heavyChargeShown = 0;
+  let heavyShake = 0;
+  let heavyAtHold = 0;
   let drinkClock = 0;
   let dodgeClock = 0;
   let gaitTurn = 0;
@@ -1471,7 +1557,11 @@ export function createWeaponRig(
       sampled.ch[C.MAIN_WEIGHT] = 0;
       return;
     }
-    const t = keyTime();
+    sampleKeys(frames, keyTime());
+  };
+
+  /** The pose at key time t through a list of keys, starting from the entry pose and heading for the stance after. */
+  const sampleKeys = (frames: Frame[], t: number) => {
     const count = frames.length;
     let next = 0;
     while (next < count && frames[next].at <= t) next += 1;
@@ -1495,6 +1585,86 @@ export function createWeaponRig(
     if (steppingIn) stepFeet(ch, entry.ch, p2.ch, to > from ? (t - from) / (to - from) : 1);
     splineRotation(sampled.main, p0.main, p1.main, p2.main, p3.main, eased);
     splineRotation(sampled.off, p0.off, p1.off, p2.off, p3.off, eased);
+  };
+
+  /**
+   * The heavy's keys, plus the charge: toward the charged pose and trembling while it is held, and the charged
+   * part fading out over the first stretch of the release so the strike starts from where the hold ended.
+   */
+  const sampleHeavy = () => {
+    if (!heavyMoves) {
+      sampleIdle();
+      return;
+    }
+    sampleKeys(heavyMoves.frames, heavyT);
+    const { ch } = sampled;
+    const { holdAt, fadeTo } = heavyMoves;
+    const past = heavyT > holdAt ? smoothStep(holdAt, Math.max(holdAt + 1e-4, fadeTo), heavyT) : 0;
+    const lean = heavyChargeShown * (1 - past);
+    if (lean > 1e-4) {
+      const { charged } = heavyMoves;
+      for (let i = 0; i < C.COUNT; i += 1) ch[i] += charged[i] * lean;
+      sampled.main.premultiply(scratchQ.identity().slerp(heavyMoves.chargedTurn, lean));
+    }
+    const shake = heavyShake * heavyMoves.chargeShake;
+    if (shake > 1e-5) {
+      // A few unrelated fast waves read as strain rather than as a wobble.
+      const t = clock;
+      ch[C.GRIP] += shake * (0.6 * Math.sin(t * 31) + 0.4 * Math.sin(t * 53 + 1.3));
+      ch[C.GRIP + 1] += shake * (0.6 * Math.sin(t * 37 + 0.7) + 0.4 * Math.sin(t * 61));
+      ch[C.GRIP + 2] += shake * 0.5 * Math.sin(t * 43 + 2.1);
+      ch[C.HIPS] += shake * 0.25 * Math.sin(t * 27 + 0.9);
+      ch[C.HIPS + 1] += shake * 0.35 * Math.sin(t * 29 + 0.4);
+      ch[C.LEAN] += shake * 0.6 * Math.sin(t * 23 + 1.1);
+      if (mainItem) sampled.main.premultiply(scratchQ.setFromAxisAngle(X_AXIS, (shake * 0.5 * Math.sin(t * 47 + 0.3)) / mainItem.tip));
+    }
+    // A breath at the hold, which an attack's keys otherwise leave out.
+    if (heavyAtHold > 0.002) ch[C.BREATH] = Math.max(ch[C.BREATH], HEAVY_HOLD_BREATH * heavyAtHold);
+  };
+
+  /**
+   * Moves the heavy's clock on. It stops at the hold key while the rules hold, waits there a moment for a hold
+   * that hasn't arrived yet, never goes back, and makes up any wait that turned out not to be a hold.
+   */
+  const advanceHeavy = (seconds: number) => {
+    if (!heavyOn || !heavyMoves) return;
+    const rate = heavySeconds > 0 ? 1 / heavySeconds : 0;
+    const { holdAt } = heavyMoves;
+    let left = seconds;
+    for (let guard = 0; guard < 4 && left > 1e-9; guard += 1) {
+      if (heavyT < holdAt) {
+        // The rules are already charging, so these keys are behind: hurry up to the hold.
+        const speed = rate * (heavyHolding ? 1 + HEAVY_HURRY : 1);
+        if (speed <= 0) return;
+        const reached = heavyT + left * speed;
+        if (reached < holdAt) {
+          heavyT = reached;
+          return;
+        }
+        left -= (holdAt - heavyT) / speed;
+        heavyT = holdAt;
+        // A hold that has already come and gone was a tap: carry straight on.
+        heavyParked = !(heavyHeld && !heavyHolding);
+        heavyWaited = 0;
+        continue;
+      }
+      if (heavyParked) {
+        if (heavyHolding) return;
+        if (!heavyHeld && heavyWaited < HEAVY_HOLD_GRACE_SECONDS) {
+          const wait = Math.min(left, HEAVY_HOLD_GRACE_SECONDS - heavyWaited);
+          heavyWaited += wait;
+          heavyLag += wait;
+          left -= wait;
+          continue;
+        }
+        heavyParked = false;
+      }
+      // Released: the keys run on, quicker for a while if a wait has to be made up.
+      const extra = Math.min(heavyLag / HEAVY_CATCH_UP, left);
+      heavyLag = Math.max(0, heavyLag - extra * HEAVY_CATCH_UP);
+      heavyT = Math.min(1, heavyT + (left + extra * HEAVY_CATCH_UP) * rate);
+      left = 0;
+    }
   };
 
   /** The tuck peaks halfway through the roll and is gone at both ends, so it never pops. */
@@ -1558,6 +1728,9 @@ export function createWeaponRig(
       case 'critical':
         sampleAttack();
         break;
+      case 'heavy':
+        sampleHeavy();
+        break;
       case 'idle':
         sampleIdle();
         break;
@@ -1578,7 +1751,7 @@ export function createWeaponRig(
       for (let i = 0; i < C.COUNT; i += 1) carried[i] = output.ch[i] - sampled.ch[i];
       if (carryIsStep) stepFrom.set(output.ch);
       // Feet stepping into an attack start from where they are, and fading in the first frame's move would flatten the step.
-      if (source === 'attack') {
+      if (source === 'attack' || source === 'heavy') {
         for (const foot of [C.FOOT_L, C.FOOT_R]) carried.fill(0, foot, foot + 3);
       }
       carriedMain.copy(output.main).multiply(scratchQ.copy(sampled.main).invert());
@@ -1599,19 +1772,20 @@ export function createWeaponRig(
 
   /** Decides where the bow belongs this frame. Running and rolling put it away at once, whatever the delay has left. */
   const updateBowCarry = (seconds: number, animation: AnimationId) => {
-    if (animation === 'attack') bowReadyLeft = BOW_READY_SECONDS;
+    const shooting = animation === 'attack' || animation === 'heavy';
+    if (shooting) bowReadyLeft = BOW_READY_SECONDS;
     else if (animation === 'idle' || animation === 'walk' || animation === 'hit') bowReadyLeft = Math.max(0, bowReadyLeft - seconds);
     else bowReadyLeft = 0;
     const wasSlung = bowSlung;
-    bowSlung = animation !== 'attack' && animation !== 'death' && bowReadyLeft <= 0;
+    bowSlung = !shooting && animation !== 'death' && bowReadyLeft <= 0;
     if (bowSlung && !wasSlung) {
       // Letting go is a blend like any other, so the arms ease back to the clips without a pop.
       needsCarry = true;
       carryIsStep = false;
       carrySeconds = BOW_STOW_SECONDS;
     }
-    if (animation === 'attack') {
-      const taken = (keyTime() - BOW_TAKE_FROM) / (BOW_TAKE_UNTIL - BOW_TAKE_FROM);
+    if (shooting) {
+      const taken = (shotTime(animation) - BOW_TAKE_FROM) / (BOW_TAKE_UNTIL - BOW_TAKE_FROM);
       bowInHand = Math.max(bowInHand, Math.min(1, taken));
     } else if (animation !== 'death') {
       // Dead hands stay as they were: a bow in hand falls with the hand.
@@ -1619,9 +1793,12 @@ export function createWeaponRig(
     }
   };
 
+  /** How far through a shot the keys are: a heavy runs on its own clock. */
+  const shotTime = (animation: AnimationId) => (animation === 'heavy' ? heavyT : keyTime());
+
   /** A shot that starts from the back sends the right hand behind the shoulder first. The bell is gone by the shot's first key, which then plays as authored. */
-  const reachForBow = () => {
-    const u = keyTime() / BOW_REACH_UNTIL;
+  const reachForBow = (animation: AnimationId) => {
+    const u = shotTime(animation) / BOW_REACH_UNTIL;
     if (u >= 1) return;
     const { ch } = output;
     const bell = Math.sin(u * Math.PI) ** 2;
@@ -2037,6 +2214,12 @@ export function createWeaponRig(
     }
   };
 
+  /** The heavy's keys mapped onto an attack's for the tome's page and glow: its impact lands where a cast's does. */
+  const heavyBookPhase = () => {
+    const hit = heavyMoves ? heavyMoves.impactAt : 0.5;
+    return heavyT <= hit ? (heavyT / Math.max(1e-4, hit)) * 0.5 : 0.5 + ((heavyT - hit) / Math.max(1e-4, 1 - hit)) * 0.5;
+  };
+
   /** A channel's point, in the chest's frame, as a world position. Rises a little with each breath. */
   const chestOffset = (channel: number, rise: number, to: THREE.Vector3) => {
     const { ch } = output;
@@ -2068,8 +2251,16 @@ export function createWeaponRig(
       }
       // A finished critical keeps its last frame until the next animation, but no longer counts as playing.
       if (attacking && attackClock >= playSeconds) attacking = false;
+      if (animation === 'heavy') advanceHeavy(seconds);
+      else heavyOn = false;
+      // The hold's breath and tremble come and go smoothly, whatever the rules do.
+      const parkedAtHold = heavyOn && heavyMoves !== null && heavyT === heavyMoves.holdAt && (heavyParked || heavyHolding);
+      const easeIn = 1 - Math.exp(-seconds * HEAVY_SHAKE_RATE);
+      heavyAtHold += ((parkedAtHold ? 1 : 0) - heavyAtHold) * easeIn;
+      heavyShake += ((parkedAtHold && heavyHolding ? heavyChargeShown : 0) - heavyShake) * easeIn;
+      heavyChargeShown += ((heavyOn ? heavyCharge : 0) - heavyChargeShown) * (1 - Math.exp(-seconds * HEAVY_CHARGE_RATE));
       if (animation !== source) {
-        carryIsStep = source === 'attack' && animation === 'idle';
+        carryIsStep = (source === 'attack' || source === 'heavy') && animation === 'idle';
         const leavingRun = source === 'run';
         const leavingRest = source === 'rest';
         source = animation;
@@ -2079,6 +2270,8 @@ export function createWeaponRig(
             ? critical
               ? CRITICAL_TRANSITION_SECONDS
               : ATTACK_TRANSITION_SECONDS
+            : animation === 'heavy'
+              ? HEAVY_TRANSITION_SECONDS
             : animation === 'death'
               ? DEATH_TRANSITION_SECONDS
               : animation === 'hit'
@@ -2099,7 +2292,7 @@ export function createWeaponRig(
       sample(animation);
       carryAge = Math.min(1, carryAge + seconds / carrySeconds);
       composeOutput();
-      if (bowFromBack && animation === 'attack') reachForBow();
+      if (bowFromBack && (animation === 'attack' || animation === 'heavy')) reachForBow(animation);
       const { ch } = output;
       const wantsBowHand = ch[C.DRAW] > 0.01 ? 1 : 0;
       bowHands += (wantsBowHand - bowHands) * (1 - Math.exp(-seconds * SECOND_HAND_RATE));
@@ -2142,7 +2335,7 @@ export function createWeaponRig(
         if (quiver) quiver.visible = !weaponsPutAway;
       }
       if (offItem?.built) {
-        animateOpenBook(offItem.holder.children[0], clock, attacking ? keyTime() : -1);
+        animateOpenBook(offItem.holder.children[0], clock, attacking ? keyTime() : heavyOn ? heavyBookPhase() : -1, heavyOn ? heavyChargeShown : 0);
       }
 
       if (bowString) {
@@ -2167,7 +2360,7 @@ export function createWeaponRig(
           // Once the string has been pulled and let go, this arrow is gone until the next attack.
           if (ch[C.DRAW] > 0.5) arrowDrawn = true;
           const nock = Math.min(1, ch[C.NOCK]);
-          arrow.visible = animation === 'attack' && nock > 0.01 && !(arrowDrawn && ch[C.DRAW] < 0.3);
+          arrow.visible = (animation === 'attack' || animation === 'heavy') && nock > 0.01 && !(arrowDrawn && ch[C.DRAW] < 0.3);
           if (arrow.visible) {
             arrow.position.set(0, 0, back);
             arrow.quaternion.setFromUnitVectors(ARROW_UP, ARROW_FORWARD);
@@ -2255,6 +2448,41 @@ export function createWeaponRig(
 
     criticalTravel: compiled.critical.travel,
     criticalClip: compiled.critical.clip,
+
+    startHeavy() {
+      heavyOn = heavyMoves !== null;
+      heavyT = 0;
+      heavyHolding = false;
+      heavyHeld = false;
+      heavyParked = false;
+      heavyWaited = 0;
+      heavyLag = 0;
+      heavyCharge = 0;
+      heavyChargeShown = 0;
+      arrowDrawn = false;
+      bowFromBack = bowInHand < 0.5;
+      copyFrame(output, entry);
+      if (source === 'attack' || source === 'heavy') {
+        // Straight out of another swing: the entry pose already covers the switch.
+        needsCarry = true;
+        carrySeconds = ATTACK_TRANSITION_SECONDS;
+      }
+    },
+
+    setHeavyHold(holding, charge) {
+      if (!heavyOn) return;
+      // A hold that turns up after the keys have passed the hold key changes nothing: they never go back.
+      if (holding && !(heavyMoves && heavyT > heavyMoves.holdAt)) {
+        heavyHeld = true;
+        heavyLag = 0;
+      }
+      heavyHolding = holding;
+      heavyCharge = Number.isFinite(charge) ? Math.min(1, Math.max(0, charge)) : 0;
+    },
+
+    heavyPhase: () => (heavyOn ? heavyT : -1),
+    heavyMarks: () => heavyMoves?.marks ?? EMPTY_MARKS,
+    heavyClip: setup.heavy?.clip,
 
     stretch: () => stretch,
     legStretch: () => legStretch,

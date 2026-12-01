@@ -2,9 +2,10 @@ import { padFamily, getInputDevice, setInputDevice } from './inputDevice';
 import { setGameActive } from '../ui/padNav';
 
 /**
- * Controller support, using Elden Ring's default layout as far as this game has the same actions:
- * R1/RB attack, R3 lock on, Circle/B roll (tap) and run (hold), Cross/A jump, Square/X use potion,
- * Triangle/Y interact, Options/Menu pause, and the small button beside it opens the map. Source: https://eldenring.wiki.gg/wiki/Controls
+ * Controller support, laid out the way most third-person action games with lock-on do it, as far as
+ * this game has the same actions: R1/RB attack, R2/RT heavy attack (hold to charge), R3 lock on,
+ * Circle/B roll (tap) and run (hold), Cross/A jump, Square/X use potion, Triangle/Y interact,
+ * Options/Menu pause, and the small button beside it opens the map.
  * Every other button is left unassigned on purpose.
  *
  * Menus: while poll() is told a menu is open, the site-wide controller layer (ui/padNav.ts) moves
@@ -20,6 +21,8 @@ const BUTTON = {
   square: 2,
   triangle: 3,
   r1: 5,
+  /** Right trigger. Its pressed flag follows the browser's own threshold on the analog value. */
+  r2: 7,
   share: 8,
   options: 9,
   r3: 11,
@@ -38,7 +41,7 @@ const RUN_HOLD_SECONDS = 0.25;
 const FLICK_ON = 0.75;
 const FLICK_OFF = 0.4;
 
-export type PadAction = 'attack' | 'lock' | 'roll' | 'jump' | 'potion' | 'interact' | 'map' | 'pause';
+export type PadAction = 'attack' | 'heavy' | 'lock' | 'roll' | 'jump' | 'potion' | 'interact' | 'map' | 'pause';
 /** Only 'back' is sent now. The others stay in the type so older callers still compile. */
 export type MenuNav = 'up' | 'down' | 'confirm' | 'back';
 
@@ -81,6 +84,8 @@ export class GamepadInput {
   /** Right stick: x is right, y is down. Zero while a menu is open. */
   readonly look = { x: 0, y: 0 };
   run = false;
+  /** R2/RT is held down in play: a heavy attack keeps charging. False in menus, after resetHeld and when the pad is lost. */
+  heavyHeld = false;
 
   private readonly wasDown = new Map<number, boolean[]>();
   private activeIndex: number | null = null;
@@ -115,7 +120,10 @@ export class GamepadInput {
     }
     if (active) {
       if (isBusy(active)) setInputDevice(padFamily(active.id));
-      if (inMenu) this.pollMenu(active);
+      if (inMenu) {
+        this.heavyHeld = false;
+        this.pollMenu(active);
+      }
       else this.pollPlay(active, seconds);
     }
     for (const pad of pads) this.wasDown.set(pad.index, pad.buttons.map((button) => button.pressed));
@@ -169,6 +177,8 @@ export class GamepadInput {
     shapeStick(axes[2] ?? 0, axes[3] ?? 0, LOOK_DEADZONE, LOOK_CURVE, this.look);
 
     if (this.pressed(pad, BUTTON.r1)) this.events.onAction('attack');
+    if (this.pressed(pad, BUTTON.r2)) this.events.onAction('heavy');
+    this.heavyHeld = !!pad.buttons[BUTTON.r2]?.pressed;
     if (this.pressed(pad, BUTTON.r3)) this.events.onAction('lock');
     if (this.pressed(pad, BUTTON.cross)) this.events.onAction('jump');
     if (this.pressed(pad, BUTTON.square)) this.events.onAction('potion');
@@ -220,6 +230,7 @@ export class GamepadInput {
     this.look.x = 0;
     this.look.y = 0;
     this.run = false;
+    this.heavyHeld = false;
     this.circleArmed = false;
     this.circleSeconds = 0;
     this.flickArmed = false;

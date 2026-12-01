@@ -1,17 +1,27 @@
 import { artUrl } from '../art';
-import { useCallback, useEffect, useRef, useState, type MouseEvent, type ReactNode, type RefObject } from 'react';
+import { useCallback, useEffect, useRef, useState, type MouseEvent, type RefObject } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { GameClient, type BossHud, type HudState } from '../game/GameClient';
+import { GameClient, type BossHud, type HudState, type TitleCard } from '../game/GameClient';
+import { BOSS_NAME } from '../../../shared/boss';
+import { findGrace, TRAVEL_BLOCK_TEXT, TRAVEL_COOLDOWN_SECONDS } from '../../../shared/graces';
+import { MAP } from '../../../shared/mapData';
 import type { ConnectionStatus } from '../game/net';
 import { BinaryDust } from '../components/BinaryDust';
 import { controlsFor } from '../components/Hud';
+import { GpuNotice } from '../components/GpuNotice';
 import { GraceMenu } from '../components/GraceMenu';
 import { Icon } from '../components/Icon';
-import { ActionGlyph, useInputDevice } from '../components/InputGlyph';
+import { ActionGlyph, PadGlyph, useInputDevice } from '../components/InputGlyph';
+import { SettingsPanel } from '../components/SettingsPanel';
 import { WorldMap, WorldMapLegend } from '../components/WorldMap';
 import { getInputDevice } from '../game/inputDevice';
 import { useSession } from '../session';
+import { useSettings } from '../settings';
+import { sound } from '../sound';
+import { menuFocus } from '../ui/menuFocus';
 import { PadHints, type PadHint } from '../ui/PadHints';
+import '../styles/menus.css';
+import '../styles/grace-pad.css';
 import '../styles/game-pad.css';
 
 const STATUS_MESSAGE: Partial<Record<ConnectionStatus, string>> = {
@@ -23,25 +33,48 @@ const STATUS_MESSAGE: Partial<Record<ConnectionStatus, string>> = {
 
 const BANNER_MS = 2600;
 
+/** A title card fades in for 0.5 s, holds, then fades out for 1 s. pages.css has the same timings. */
+const TITLE_HOLD_MS: Record<TitleCard['kind'], number> = { boss: 2600, victory: 3500 };
+const TITLE_FADE_MS = 1500;
+
+
+/** Whole seconds as m:ss, so 42 is 0:42 and 75 is 1:15. */
+function clockTime(seconds: number): string {
+  const whole = Math.max(0, Math.ceil(seconds));
+  return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, '0')}`;
+}
+
 /* The controller hint bars for each in-game screen. Nothing shows while playing. */
 const PAUSE_HINTS: PadHint[] = [
   { button: 'dpad', label: 'Move' },
   { button: 'confirm', label: 'Select' },
   { button: 'back', label: 'Resume' },
-  { button: 'select', label: 'World map' },
+  { button: 'select', label: 'Map' },
 ];
 /** A fallback: the grace menu can show its own bar (at priority 0 or more), which then replaces this. */
 const GRACE_HINTS: PadHint[] = [
   { button: 'dpad', label: 'Move' },
   { button: 'confirm', label: 'Select' },
   { button: 'back', label: 'Back' },
-  { button: 'select', label: 'World map' },
+  { button: 'select', label: 'Map' },
 ];
 const MAP_HINTS: PadHint[] = [
   { button: 'dpad', label: 'Move' },
-  { button: 'confirm', label: 'Select' },
+  { button: 'confirm', label: 'Choose' },
   { button: 'back', label: 'Close map' },
 ];
+
+/** How long "Travelling…" waits for the server before the bar lets you try again. */
+const TRAVEL_WAIT_MS = 4000;
+/** A refusal counts as the answer to a travel request only this soon after it. */
+const TRAVEL_REPLY_MS = 5000;
+
+/** What the map's travel bar shows for the chosen grace. */
+interface TravelReply {
+  grace: number;
+  text: string;
+  sending: boolean;
+}
 /** The map can open over the grace menu, so its bar sits above anything the grace menu shows. */
 const MAP_HINTS_PRIORITY = 2;
 const GRACE_HINTS_PRIORITY = -0.5;
@@ -98,9 +131,15 @@ function Bar({ kind, title, percent, tall }: { kind: string; title: string; perc
 function BossBar({ boss }: { boss: BossHud }) {
   const percent = Math.max(0, Math.min(100, boss.share));
   const stance = Math.max(0, Math.min(100, boss.stunned ? boss.stun : boss.stance));
+  const fighters = boss.fighters ?? 0;
+  const phaseTwo = boss.phase === 2;
+  const classes = `boss-hud${boss.fading ? ' boss-hud--fading' : ''}${phaseTwo ? ' boss-hud--phase2' : ''}`;
   return (
-    <div className={`boss-hud${boss.fading ? ' boss-hud--fading' : ''}`} role="group" aria-label={`${boss.name}, ${Math.round(percent)} percent health`}>
-      <p className="boss-hud__name">{boss.name}</p>
+    <div className={classes} role="group" aria-label={`${boss.name}, ${Math.round(percent)} percent health`}>
+      <p className="boss-hud__name">
+        <span>{boss.name}</span>
+        {fighters >= 2 && <small className="boss-hud__fighters">{fighters} fighters</small>}
+      </p>
       <div className="boss-hud__track">
         <span className="boss-hud__chip" style={{ width: `${percent}%` }} />
         <span className="boss-hud__fill" style={{ width: `${percent}%` }} />
@@ -119,26 +158,65 @@ function BossBar({ boss }: { boss: BossHud }) {
 }
 
 /**
- * A checkbox setting. On a controller the whole row is the item, so the highlight frames the words as well
- * as the box, and pressing it flips the setting without sending focus into the little box. A mouse click or
- * the keyboard work on the checkbox as usual.
+ * A big centred title over the game: the boss's name as its fight begins, or the line when it falls. The CSS
+ * fades it in, holds and fades it out; the page removes it once that's done.
  */
-function SettingToggle({ checked, onChange, children }: { checked: boolean; onChange: (on: boolean) => void; children: ReactNode }) {
+function TitleOverlay({ card }: { card: TitleCard }) {
   return (
-    <label
-      data-pad-item
-      className={checked ? 'is-on' : undefined}
-      onClick={(event) => {
-        // A controller's press is a click with no mouse behind it, aimed at the row itself.
-        if (event.detail !== 0 || event.target !== event.currentTarget) return;
-        event.preventDefault();
-        onChange(!checked);
-      }}
-    >
-      <input type="checkbox" data-pad-skip checked={checked} onChange={(event) => onChange(event.target.checked)} />
-      {children}
-      <span className="game__setting-state" aria-hidden="true">{checked ? 'On' : 'Off'}</span>
-    </label>
+    <div className={`title-card title-card--${card.kind}`} role="status" aria-live="polite">
+      <strong className="title-card__title">{card.title}</strong>
+      <span className="title-card__rule" aria-hidden="true" />
+      <small className="title-card__subtitle">{card.subtitle}</small>
+    </div>
+  );
+}
+
+/**
+ * The strip under the map: the chosen grace and a Travel button, or in plain words why travel can't happen now,
+ * or the server's answer to the last request.
+ */
+function TravelBar({
+  chosen,
+  reply,
+  problem,
+  onTravel,
+}: {
+  chosen: number | null;
+  reply: TravelReply | null;
+  problem: string | null;
+  onTravel: (grace: number) => void;
+}) {
+  const grace = chosen === null ? undefined : findGrace(MAP.graces, chosen);
+  if (!grace) {
+    return (
+      <div className="map-travel" role="status">
+        <p className="map-travel__hint">Choose a Binary Grace on the map to travel there.</p>
+      </div>
+    );
+  }
+  // Right after a refusal, the refusal says it better than the short wait does.
+  const shown = reply && !reply.sending && problem === 'Wait a moment and try again.' ? null : problem;
+  return (
+    <div className={`map-travel${grace.boss ? ' map-travel--boss' : ''}`} role="status">
+      <div className="map-travel__place">
+        <strong className="map-travel__name">
+          {grace.name}
+          {grace.boss && <span className="map-tag">Boss arena</span>}
+        </strong>
+        {grace.boss && <span className="map-travel__line">If the bull is awake, you join the fight.</span>}
+        {reply && !reply.sending && <span className="map-travel__reply">{reply.text}</span>}
+      </div>
+      {reply?.sending ? (
+        <p className="map-travel__state">Travelling…</p>
+      ) : shown ? (
+        <p className="map-travel__state map-travel__state--blocked">{shown}</p>
+      ) : (
+        <button type="button" className="btn btn--primary map-travel__go" onClick={() => onTravel(grace.id)}>
+          <span className="grace-pad__only"><PadGlyph button="confirm" /></span>
+          {grace.boss ? 'Travel into the arena' : 'Travel'}
+        </button>
+      )}
+    </div>
   );
 }
 
@@ -157,8 +235,18 @@ export function GamePage() {
   const dustRef = useRef<HTMLElement>(null);
   const [banner, setBanner] = useState<{ key: number; title: string; detail: string } | null>(null);
   const [notice, setNotice] = useState<{ key: number; text: string } | null>(null);
-  const [vhsOn, setVhsOn] = useState(true);
-  const [reduceShake, setReduceShake] = useState(false);
+  const [title, setTitle] = useState<(TitleCard & { key: number }) | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const settingsOpenRef = useRef(false);
+  const settingsElement = useRef<HTMLDivElement>(null);
+  const settingsButton = useRef<HTMLButtonElement>(null);
+  const { showFps } = useSettings();
+  /** The grace chosen on the map, and what the travel bar says about it. */
+  const [chosen, setChosen] = useState<number | null>(null);
+  const [travel, setTravel] = useState<TravelReply | null>(null);
+  const travelAt = useRef(Number.NEGATIVE_INFINITY);
+  const travelTimer = useRef(0);
+  const [, setCooldownTick] = useState(0);
   /** The grace you're sitting at, by the server's word, or 0. */
   const [graceId, setGraceId] = useState(0);
   const [mapOpen, setMapOpen] = useState(false);
@@ -175,6 +263,16 @@ export function GamePage() {
   const showMap = useCallback((open: boolean) => {
     mapRef.current = open;
     setMapOpen(open);
+    // Each time the map opens it starts with nothing chosen and nothing said.
+    if (open) {
+      setChosen(null);
+      setTravel(null);
+    }
+  }, []);
+
+  const showSettings = useCallback((open: boolean) => {
+    settingsOpenRef.current = open;
+    setSettingsOpen(open);
   }, []);
 
   const showGrace = useCallback((grace: number) => {
@@ -218,8 +316,9 @@ export function GamePage() {
     if (mapRef.current) toggleMap();
     else if (graceRef.current > 0) {
       if (!graceBack.current?.()) standUp();
-    } else if (menuRef.current) client.playWithController();
-  }, [standUp, toggleMap]);
+    } else if (settingsOpenRef.current) showSettings(false);
+    else if (menuRef.current) client.playWithController();
+  }, [showSettings, standUp, toggleMap]);
 
   const hasCharacter = !!user?.hasCharacter;
 
@@ -231,6 +330,7 @@ export function GamePage() {
     if (!hasCharacter || !canvasRef.current || !plateRef.current) return;
     let bannerTimer = 0;
     let noticeTimer = 0;
+    let titleTimer = 0;
     const client = new GameClient(canvasRef.current, plateRef.current, {
       onStatus: (next) => {
         if (next === 'no_character') {
@@ -264,6 +364,11 @@ export function GamePage() {
         setBanner({ key: performance.now(), title, detail });
         bannerTimer = window.setTimeout(() => setBanner(null), BANNER_MS);
       },
+      onTitle: (card) => {
+        window.clearTimeout(titleTimer);
+        setTitle({ ...card, key: performance.now() });
+        titleTimer = window.setTimeout(() => setTitle(null), (TITLE_HOLD_MS[card.kind] ?? 2600) + TITLE_FADE_MS);
+      },
       onNotice: (text) => {
         window.clearTimeout(noticeTimer);
         setNotice({ key: performance.now(), text });
@@ -271,8 +376,26 @@ export function GamePage() {
       },
       onRest: (grace) => {
         showGrace(grace);
-        if (grace > 0) clientRef.current?.openOverlay();
-        else if (!mapRef.current) clientRef.current?.closeOverlay(true);
+        if (grace > 0) {
+          // Travel worked (or you sat down): the map gives way to the grace menu.
+          if (mapRef.current) showMap(false);
+          showSettings(false);
+          clientRef.current?.openOverlay();
+        } else if (!mapRef.current) clientRef.current?.closeOverlay(true);
+      },
+      // A travel request the server turned down: the map's bar says why.
+      onRefused: (_reason, text) => {
+        if (!mapRef.current || performance.now() - travelAt.current > TRAVEL_REPLY_MS) return;
+        window.clearTimeout(travelTimer.current);
+        setTravel((current) => (current ? { ...current, text, sending: false } : current));
+      },
+      // Travel into a live boss fight puts you inside the gate standing up, so no onRest comes: close the map here.
+      onArrived: () => {
+        if (!mapRef.current || graceRef.current > 0 || performance.now() - travelAt.current > TRAVEL_REPLY_MS) return;
+        window.clearTimeout(travelTimer.current);
+        showMap(false);
+        setTravel(null);
+        clientRef.current?.closeOverlay(true);
       },
       onMapKey: toggleMap,
       // Only 'back' comes now: Options/Menu with a menu open, or Esc with an overlay open. Moving around
@@ -280,24 +403,82 @@ export function GamePage() {
       onMenu: backOut,
     });
     clientRef.current = client;
-    setVhsOn(client.vhsOn);
-    setReduceShake(client.reduceShake);
     return () => {
       window.clearTimeout(bannerTimer);
       window.clearTimeout(noticeTimer);
+      window.clearTimeout(titleTimer);
       clientRef.current = null;
       client.dispose();
     };
-  }, [backOut, hasCharacter, navigate, refresh, showGrace, showMap, standUp, toggleMap]);
+  }, [backOut, hasCharacter, navigate, refresh, showGrace, showMap, showSettings, standUp, toggleMap]);
+
+  useEffect(() => () => window.clearTimeout(travelTimer.current), []);
 
   const message = STATUS_MESSAGE[status];
   const dead = !!hud && hud.deadSeconds > 0;
+  const bossReturn = hud?.bossReturn;
+  const returning = typeof bossReturn === 'number' && Number.isFinite(bossReturn) && bossReturn > 0 && !dead && status === 'open';
   const graceShown = graceId > 0 && !!hud?.me && status === 'open';
   const mapShown = mapOpen && status === 'open';
-  const pauseShown = !locked && status === 'open' && graceId === 0 && !mapOpen;
+  const settingsShown = settingsOpen && !locked && status === 'open' && graceId === 0 && !mapOpen;
+  const pauseShown = !locked && status === 'open' && graceId === 0 && !mapOpen && !settingsShown;
   usePadBack(graceElement, graceShown, backOut);
   usePadBack(mapElement, mapShown, backOut);
   usePadBack(menuRef, pauseShown, backOut);
+  usePadBack(settingsElement, settingsShown, () => showSettings(false));
+
+  // Esc on the Settings screen goes back to the pause card. (The game itself only hears Esc while playing.)
+  useEffect(() => {
+    if (!settingsShown) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      showSettings(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [settingsShown, showSettings]);
+
+  // Back on the pause card, the highlight returns to the Settings button.
+  const settingsWasShown = useRef(false);
+  useEffect(() => {
+    if (settingsWasShown.current && !settingsShown && pauseShown) menuFocus(settingsButton.current);
+    settingsWasShown.current = settingsShown;
+  }, [settingsShown, pauseShown]);
+
+  /** Why the map can't travel to this grace right now, in plain words, or null when it can. */
+  const travelProblem = (grace: number): string | null => {
+    if (graceId > 0 && grace === graceId) return 'You are here.';
+    if (hud?.travelBlock) return TRAVEL_BLOCK_TEXT[hud.travelBlock];
+    if (performance.now() - travelAt.current < TRAVEL_COOLDOWN_SECONDS * 1000) return 'Wait a moment and try again.';
+    return null;
+  };
+
+  /** Asks the server to travel. It answers by sitting you at the grace (onRest) or with a refusal (onRefused). */
+  const travelTo = (grace: number) => {
+    const client = clientRef.current;
+    if (!client) return;
+    if (travelProblem(grace)) {
+      sound.play('error');
+      return;
+    }
+    travelAt.current = performance.now();
+    setTravel({ grace, text: 'Travelling…', sending: true });
+    sound.play('confirm');
+    client.travelTo(grace);
+    window.clearTimeout(travelTimer.current);
+    travelTimer.current = window.setTimeout(() => {
+      setTravel((current) => (current?.sending ? null : current));
+      setCooldownTick((tick) => tick + 1);
+    }, TRAVEL_WAIT_MS);
+  };
+
+  const chooseGrace = (grace: number) => {
+    if (grace === chosen) return;
+    setChosen(grace);
+    setTravel(null);
+    sound.play('hover');
+  };
 
   /** A mouse click asks for pointer lock. A controller (or the keyboard, while a controller is in use) needs none. */
   const play = (event: MouseEvent) => {
@@ -327,6 +508,12 @@ export function GamePage() {
         </div>
 
         {hud?.boss && <BossBar boss={hud.boss} />}
+
+        {returning && (
+          <p className="game__boss-return" role="timer" aria-live="off">
+            {BOSS_NAME} returns in <span>{clockTime(bossReturn)}</span>
+          </p>
+        )}
 
         <div className="game__dust" title="Binary Dust. Spend it to raise your stats.">
           <BinaryDust />
@@ -367,6 +554,7 @@ export function GamePage() {
           <small>{banner.detail}</small>
         </div>
       )}
+      {title && !dead && <TitleOverlay key={title.key} card={title} />}
       {dead && (
         <div className="game__death" role="status">
           <strong>Fallen</strong>
@@ -374,19 +562,20 @@ export function GamePage() {
         </div>
       )}
 
+      {showFps && typeof hud?.fps === 'number' && (
+        <p className="game__fps" aria-hidden="true">{Math.round(hud.fps)} FPS</p>
+      )}
+
       {graceShown && hud?.me && (
         <div ref={graceElement} className="grace-screen" data-pad-scope="grace">
           <PadHints hints={GRACE_HINTS} priority={GRACE_HINTS_PRIORITY} />
           <GraceMenu
+            key={graceId}
             grace={graceId}
             me={hud.me}
             dust={hud.dust}
-            lit={hud.graces}
-            view={mapView}
             backRef={graceBack}
             onUpgrade={(stat) => clientRef.current?.upgradeStat(stat)}
-            onTravel={(grace) => clientRef.current?.travelTo(grace)}
-            onOpenMap={toggleMap}
             onStand={standUp}
           />
         </div>
@@ -397,16 +586,32 @@ export function GamePage() {
           <PadHints hints={MAP_HINTS} priority={MAP_HINTS_PRIORITY} />
           <div className="map-screen__card">
             <header className="map-screen__head">
-              <h1>World Map</h1>
-              <button type="button" className="btn btn--primary btn--small" onClick={toggleMap}>Close</button>
+              <h1 className="menu-title">Map</h1>
+              <button type="button" className="btn btn--small" onClick={toggleMap}>Close</button>
             </header>
             <WorldMap
               view={mapView}
               lit={hud?.graces ?? []}
               here={graceId > 0 ? graceId : undefined}
-              onPick={graceId > 0 ? (grace) => clientRef.current?.travelTo(grace) : undefined}
+              selected={chosen}
+              onSelect={chooseGrace}
+              onPick={travelTo}
+            />
+            <TravelBar
+              chosen={chosen}
+              reply={travel && travel.grace === chosen ? travel : null}
+              problem={chosen === null ? null : travelProblem(chosen)}
+              onTravel={travelTo}
             />
             <WorldMapLegend />
+          </div>
+        </div>
+      )}
+
+      {settingsShown && (
+        <div className="game__menu game__menu--settings">
+          <div ref={settingsElement} className="game__settings-card" data-pad-scope="settings">
+            <SettingsPanel onBack={() => showSettings(false)} />
           </div>
         </div>
       )}
@@ -415,10 +620,16 @@ export function GamePage() {
         <div className="game__menu">
           <PadHints hints={PAUSE_HINTS} />
           <div ref={menuRef} className="game__menu-card" data-pad-scope="pause">
-            <h1>Paused</h1>
-            <button type="button" className="btn btn--primary btn--large game__play" data-pad-default onClick={play}>
-              {device === 'keyboard' ? 'Click to Play' : <>Press <ActionGlyph action="confirm" /> to Play</>}
-            </button>
+            <h1 className="menu-title">Paused</h1>
+            <GpuNotice className="gpu-notice--game" />
+            <div className="game__menu-buttons">
+              <button type="button" className="btn btn--primary btn--large game__play" data-pad-default onClick={play}>
+                {device === 'keyboard' ? 'Click to Play' : <>Press <ActionGlyph action="confirm" /> to Play</>}
+              </button>
+              <button ref={settingsButton} type="button" className="btn game__open-settings" onClick={() => showSettings(true)}>
+                Settings
+              </button>
+            </div>
             <dl className="game__keys">
               {controlsFor(device).map(({ action, label }) => (
                 <div key={action}>
@@ -427,27 +638,6 @@ export function GamePage() {
                 </div>
               ))}
             </dl>
-            {/* On a controller the whole row is the item, so the highlight frames the words as well as the box. */}
-            <div className="game__settings">
-              <SettingToggle
-                checked={vhsOn}
-                onChange={(on) => {
-                  clientRef.current?.setVhs(on);
-                  setVhsOn(on);
-                }}
-              >
-                VHS tape look
-              </SettingToggle>
-              <SettingToggle
-                checked={reduceShake}
-                onChange={(on) => {
-                  clientRef.current?.setReduceShake(on);
-                  setReduceShake(on);
-                }}
-              >
-                Reduce camera shake
-              </SettingToggle>
-            </div>
             <div className="game__menu-links">
               <Link to="/create">Edit Character</Link>
               <Link to="/">Leave Game</Link>

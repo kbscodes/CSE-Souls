@@ -15,12 +15,15 @@ import {
   applySnapshot,
   FLAG_ATTACK,
   FLAG_DODGE,
+  FLAG_HEAVY,
+  FLAG_HEAVY_HOLD,
   FLAG_INTERACT,
   FLAG_JUMP,
   FLAG_POTION,
   FLAG_RUN,
   WS_CLOSE_EXPIRED,
   WS_CLOSE_REPLACED,
+  WS_CLOSE_REVOKED,
 } from '../../../shared/protocol';
 import {
   createState,
@@ -31,6 +34,7 @@ import {
   type SimInput,
   type SimState,
 } from '../../../shared/sim';
+import { registerLiveSocket } from '../liveSockets';
 
 /** Remote players are drawn slightly in the past, so there are always two snapshots to blend. */
 const INTERPOLATION_DELAY_MS = 110;
@@ -56,6 +60,16 @@ export interface RemoteFrame {
   resting: number;
   /** Above 0 through a critical hit, counting down. */
   criticalTime: number;
+  /** Above 0 while walking in through the fog gate, counting down from FOG_WALK_SECONDS (shared/arena.ts). */
+  fogTime: number;
+  /** ARENA_FOG and ARENA_FIGHT bits (shared/arena.ts), by the server's word. */
+  arena: number;
+  /** Above 0 while a gravity well drags this player, counting down. */
+  pullTime: number;
+  /** HEAVY_NONE, HEAVY_CHARGING or HEAVY_RELEASED (shared/sim.ts): whether attackTime is a heavy's. */
+  heavy: number;
+  /** Seconds that heavy has charged. */
+  charge: number;
 }
 
 export interface NetPlayer {
@@ -74,6 +88,8 @@ export interface NetEvents {
   onCreatures: (creatures: CreatureSnapshot[]) => void;
   /** The boss health bar from each snapshot, or undefined when this snapshot left it out. */
   onBoss: (boss: BossSnapshot | undefined) => void;
+  /** Seconds until a fallen boss comes back, from each snapshot, or undefined when it isn't down or you're far away. */
+  onBossTimer?: (seconds: number | undefined) => void;
   /** Runs after onCreatures for the same snapshot, so a hit can always find its creature. */
   onGameEvents: (events: GameEvent[]) => void;
   onSelf: (dust: number, kills: number) => void;
@@ -90,10 +106,12 @@ export interface NetEvents {
 }
 
 /**
- * What one fixed step reads from the keyboard and mouse. Interact only goes to the server. holdAttack sends
- * the attack without predicting a swing: next to a stunned boss the server may turn it into a critical instead.
+ * What one fixed step reads from the keyboard, mouse and controller. Interact only goes to the server. holdAttack
+ * sends the attack without predicting a swing: next to a stunned boss the server may turn it into a critical
+ * instead. holdHeavy does the same for the heavy button. heavy is the heavy button's press (one step), heavyHold
+ * whether it is held down (every step it is): both are predicted and sent (FLAG_HEAVY, FLAG_HEAVY_HOLD).
  */
-export type FrameInput = Omit<SimInput, 'seq'> & { interact: boolean; holdAttack?: boolean };
+export type FrameInput = Omit<SimInput, 'seq'> & { interact: boolean; holdAttack?: boolean; holdHeavy?: boolean };
 
 /**
  * The server's map is newer than this page's copy, so collisions would disagree. A reload picks up the
@@ -147,6 +165,8 @@ export class GameConnection {
   private disposed = false;
   private attempts = 0;
   private retryTimer = 0;
+  /** Takes this connection off the page's list of live sockets (liveSockets.ts). */
+  private unregister: () => void = () => undefined;
   /**
    * The last answer from the server, kept apart from state.resting: prediction can stand you up a moment
    * before the server hears of it, and that must not look like sitting back down when a snapshot arrives.
@@ -154,6 +174,8 @@ export class GameConnection {
   private serverResting = 0;
 
   constructor(private readonly events: NetEvents) {
+    // Logging out closes this for good before the server ends the session, so it can't reconnect on the old login.
+    this.unregister = registerLiveSocket(() => this.dispose());
     this.connect();
   }
 
@@ -170,7 +192,7 @@ export class GameConnection {
         this.events.onStatus('replaced');
         return;
       }
-      if (event.code === WS_CLOSE_EXPIRED) {
+      if (event.code === WS_CLOSE_EXPIRED || event.code === WS_CLOSE_REVOKED) {
         this.events.onStatus('expired');
         return;
       }
@@ -201,6 +223,7 @@ export class GameConnection {
         this.onSnapshot(message.a, message.p);
         this.events.onCreatures(message.c);
         this.events.onBoss(message.b);
+        this.events.onBossTimer?.(Number.isFinite(message.r) ? message.r : undefined);
         if (message.e) this.events.onGameEvents(message.e);
         break;
       case 'self':
@@ -299,6 +322,11 @@ export class GameConnection {
         jumpTime: entry[20],
         resting: entry[21],
         criticalTime: Number.isFinite(entry[22]) ? entry[22] : 0,
+        arena: Number.isFinite(entry[23]) ? entry[23] : 0,
+        fogTime: Number.isFinite(entry[24]) ? entry[24] : 0,
+        pullTime: Number.isFinite(entry[25]) ? entry[25] : 0,
+        heavy: Number.isFinite(entry[28]) ? entry[28] : 0,
+        charge: Number.isFinite(entry[29]) ? entry[29] : 0,
       });
       if (player.frames.length > MAX_SNAPSHOTS_KEPT) player.frames.shift();
     }
@@ -349,7 +377,19 @@ export class GameConnection {
     while (this.accumulator >= TICK_DT) {
       this.accumulator -= TICK_DT;
       const read = readInput();
-      const input: SimInput = { seq: ++this.seq, mx: read.mx, mz: read.mz, yaw: read.yaw, run: read.run, dodge: read.dodge, attack: read.attack && !read.holdAttack, potion: read.potion, jump: read.jump };
+      const input: SimInput = {
+        seq: ++this.seq,
+        mx: read.mx,
+        mz: read.mz,
+        yaw: read.yaw,
+        run: read.run,
+        dodge: read.dodge,
+        attack: read.attack && !read.holdAttack,
+        potion: read.potion,
+        jump: read.jump,
+        heavy: read.heavy === true && !read.holdHeavy,
+        heavyHold: read.heavyHold === true,
+      };
       this.previous = { ...this.state };
       stepPlayer(this.state, input, this.derived);
       this.pending.push(input);
@@ -361,7 +401,9 @@ export class GameConnection {
         (read.attack ? FLAG_ATTACK : 0) |
         (input.potion ? FLAG_POTION : 0) |
         (input.jump ? FLAG_JUMP : 0) |
-        (read.interact ? FLAG_INTERACT : 0);
+        (read.interact ? FLAG_INTERACT : 0) |
+        (read.heavy === true ? FLAG_HEAVY : 0) |
+        (read.heavyHold === true ? FLAG_HEAVY_HOLD : 0);
       const message: ClientMessage = {
         t: 'i',
         d: [
@@ -422,6 +464,7 @@ export class GameConnection {
 
   dispose(): void {
     this.disposed = true;
+    this.unregister();
     window.clearTimeout(this.retryTimer);
     this.socket?.close();
   }

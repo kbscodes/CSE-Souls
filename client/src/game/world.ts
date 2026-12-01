@@ -1,12 +1,14 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { ARENA, CLEARINGS, FOG_GATE, SPAWN, WOODS_EDGE } from '../../../shared/layout';
 import { MAP } from '../../../shared/mapData';
 import type { MapGrace } from '../../../shared/mapTypes';
-import { citadelPath, ridgePath, seededRandom, type Rgb } from '../scene/psx';
+import { ridgePath, seededRandom, type Rgb } from '../scene/psx';
 import { skyAt, worldPhase } from '../scene/worldClock';
 import { ATLAS, type AtlasSprite } from './fx/atlas';
 import { applyVertexSnap, makeTextureCrunchy } from './psxRenderer';
+import { createRelics, type RelicField } from './relics';
 
 /*
  * The world's picture. Nothing here affects play: walls and chests that block or reward live in
@@ -17,10 +19,14 @@ import { applyVertexSnap, makeTextureCrunchy } from './psxRenderer';
 const WHITE = new THREE.Color(0xffffff);
 const SKY_RADIUS = 400;
 const CHUNK = 16;
-/** Pieces inside this rectangle are the citadel. Past their reach, the simple core stands in for them. */
-const CASTLE_REACH = 100;
-const CASTLE_UPPER_REACH = 55;
-const CASTLE_RECT = { minX: -112, maxX: 112, minZ: -200, maxZ: -88 };
+/**
+ * Castle pieces inside this rectangle are Hartlof The Bull's arena: its ring wall, gatehouse and towers. They are drawn
+ * far past the fog as hazy silhouettes, so the arena looms at the end of the road; past their reach, the simple
+ * core stands in for them.
+ */
+const CASTLE_REACH = 150;
+const CASTLE_UPPER_REACH = 110;
+const CASTLE_RECT = { minX: ARENA.x - 42, maxX: ARENA.x + 42, minZ: ARENA.z - 40, maxZ: FOG_GATE.z + 8 };
 const LIGHT_COUNT = 3;
 const LIGHT_REACH = 30;
 
@@ -187,7 +193,10 @@ function reachOf(node: string, castle: boolean, upper: boolean): number {
   if (castle) return upper ? CASTLE_UPPER_REACH : CASTLE_REACH;
   if (/^(grass|mushroom|rock_small)/.test(node)) return 38;
   if (/^(fern|plant|rocks_|skull)/.test(node)) return 58;
-  if (/^(bush|barrel|crate|rubble|candle|torch|log|stump)/.test(node)) return 76;
+  if (/^(bush|barrel|crate|rubble|candle|torch|log|stump)/.test(node)) return 66;
+  // The woods are thick, and the haze has hidden a tree long before this; past it they are a large share of the
+  // triangles, mostly in the arena's clearer air looking out over the woods.
+  if (node.startsWith('tree_')) return 100;
   return 140;
 }
 
@@ -195,23 +204,35 @@ function reachOf(node: string, castle: boolean, upper: boolean): number {
 function plantTint(node: string, x: number, z: number, target: THREE.Color, random: () => number): void {
   const jitter = 0.82 + random() * 0.36;
   const isPlant = /^(grass|fern|plant)/.test(node);
+  const deep = outsideDistance(x, z) > 0.5;
   if (!isPlant) {
     const tree = /^(tree|bush)/.test(node);
-    // The two blood trees are landmarks, and at full strength they read as a cheerful autumn.
-    const value = node === 'tree_twisted_blood' ? 0.5 : tree ? 0.8 + random() * 0.4 : 0.9 + random() * 0.2;
-    target.setRGB(value, value * (0.97 + random() * 0.05), value * (0.92 + random() * 0.08));
+    // The woods past the edge are older and darker; the blood tree is a landmark that mustn't read as autumn.
+    const value = node === 'tree_twisted_blood' ? 0.5 : tree ? (0.8 + random() * 0.4) * (deep ? 0.82 : 1) : 0.9 + random() * 0.2;
+    if (tree) target.setRGB(value * 0.94, value * (0.99 + random() * 0.05), value * (0.98 + random() * 0.06));
+    else target.setRGB(value, value * (0.97 + random() * 0.05), value * (0.92 + random() * 0.08));
     return;
   }
-  if (z > 112) {
-    // Living green around the spawn, drifting into patches of dry gold out in the meadow.
+  const open = CLEARINGS.some((c) => Math.hypot(x - c.x, z - c.z) < c.radius + 2);
+  if (z < FOG_GATE.z + 4 && Math.hypot(x - ARENA.x, z - ARENA.z) < ARENA.wallRadius + 2) {
+    // Weeds pushing up through the arena's paving: dry and pale.
+    target.setRGB(1.25, 1.12, 0.72).multiplyScalar(jitter);
+  } else if (z > 72 && !deep) {
+    // Living green around the spawn, drifting into patches of dry gold.
     const patch = 0.5 + 0.5 * Math.sin(x * 0.09 + Math.sin(z * 0.07) * 2);
-    const dry = patch * smooth(20, 90, Math.hypot(x, z - 178)) * 0.8;
+    const dry = patch * smooth(8, 26, Math.hypot(x - SPAWN.x, z - SPAWN.z)) * 0.6;
     if (node.startsWith('fern')) target.setRGB(0.7 + dry * 0.25, 0.9, 0.52).multiplyScalar(jitter);
-    else target.setRGB(2.5 + dry * 1.9, 3.15 - dry * 0.1, 1.2 + dry * 0.1).multiplyScalar(jitter);
-  } else if (x > 60) {
-    target.setRGB(0.62, 0.74, 0.5).multiplyScalar(jitter);
+    else target.setRGB(2.3 + dry * 1.6, 2.95 - dry * 0.1, 1.15 + dry * 0.1).multiplyScalar(jitter);
+  } else if (z < -66) {
+    // Mistgate: grass gone gold in the haze from the gate.
+    target.setRGB(1.9, 1.75, 0.85).multiplyScalar(jitter);
+  } else if (open) {
+    // The side clearings: soft moss green where the light gets in.
+    if (node.startsWith('fern')) target.setRGB(0.66, 0.86, 0.6).multiplyScalar(jitter);
+    else target.setRGB(1.55, 2.05, 1.1).multiplyScalar(jitter);
   } else {
-    target.setRGB(1.05, 0.92, 0.62).multiplyScalar(jitter);
+    // Under the trees: cold blue-green, darker past the edge.
+    target.setRGB(0.6, 0.76, 0.6).multiplyScalar(jitter * (deep ? 0.8 : 1));
   }
 }
 
@@ -263,6 +284,7 @@ function buildPropSets(
   materials: (source: THREE.MeshStandardMaterial, castle: boolean) => THREE.MeshLambertMaterial,
   owned: { geometries: THREE.BufferGeometry[] },
   mortar: THREE.Material,
+  groundAt: (x: number, z: number) => number,
 ): PropSet[] {
   type Instance = { x: number; z: number; matrix: THREE.Matrix4 };
   const byModel = new Map<string, { file: string; node: string; castle: boolean; upper: boolean; list: Instance[] }>();
@@ -291,7 +313,9 @@ function buildPropSets(
       // Tips toward the model's own +X, which is the side the map's collider expects.
       tiltTurn.setFromAxisAngle(FORWARD, -(batch.tilt ?? 0));
       rotation.multiplyQuaternions(yawTurn, tiltTurn);
-      position.set(x, batch.y ?? 0, z);
+      // Out past the woods edge the land rises, and everything there stands on it, sunk a little at the foot.
+      const ground = groundAt(x, z);
+      position.set(x, (batch.y ?? 0) + (ground > 0.05 ? ground - 0.25 : 0), z);
       size.setScalar(batch.items[i + 3]);
       model.list.push({ x, z, matrix: new THREE.Matrix4().compose(position, rotation, size) });
     }
@@ -542,8 +566,9 @@ function buildCastleCore(material: THREE.Material): THREE.Mesh | null {
         for (const along of [-2.1, -0.7, 0.7, 2.1]) {
           box(0.8 * s, 1.1 * s, 0.26 * s, x + along * s * cos, y + 4.85 * s, z - along * s * sin, yaw);
         }
-      } else if (batch.node === 'wall_ruin' && y > 1) {
-        box(5.6 * s, 2.5 * s, 0.26 * s, x, y, z, yaw);
+      } else if (batch.node === 'wall_ruin') {
+        // Lower than the broken top, so it never pokes out of a jagged edge.
+        box(5.6 * s, (y > 1 ? 2.5 : 2.3) * s, 0.26 * s, x, y, z, yaw);
       }
     }
   }
@@ -571,9 +596,9 @@ function makeSilhouetteTexture(): THREE.CanvasTexture {
   ctx.fillStyle = '#ff0000';
   ctx.fill(ridgePath(2048, 256, 196, 46, 3));
   ctx.fillStyle = '#00ff00';
-  // The impossible distant fortress, off to the left of the real one, half in the haze.
-  ctx.fill(citadelPath(880, 226, 0.95, 4));
-  ctx.fill(citadelPath(1360, 234, 0.34, 12));
+  // One far broken tower on the hills beyond the arena, north and a little west, half in the haze.
+  ctx.fill(brokenTowerPath(968, 212, 0.42));
+  ctx.fill(brokenTowerPath(1610, 230, 0.22));
   ctx.fillStyle = '#0000ff';
   ctx.fill(ridgePath(2048, 256, 226, 26, 8));
   const texture = new THREE.CanvasTexture(canvas);
@@ -583,6 +608,30 @@ function makeSilhouetteTexture(): THREE.CanvasTexture {
   texture.magFilter = THREE.NearestFilter;
   texture.generateMipmaps = false;
   return texture;
+}
+
+/** A lone ruined tower standing on a crag: a tall shaft with a shattered top, and a lower spur beside it. */
+function brokenTowerPath(cx: number, base: number, scale: number): Path2D {
+  const s = scale;
+  const path = new Path2D();
+  path.moveTo(cx - 70 * s, base + 30 * s);
+  path.lineTo(cx - 34 * s, base + 4 * s);
+  path.lineTo(cx - 9 * s, base);
+  path.lineTo(cx - 8 * s, base - 70 * s);
+  path.lineTo(cx - 5 * s, base - 76 * s);
+  path.lineTo(cx - 1 * s, base - 71 * s);
+  path.lineTo(cx + 2 * s, base - 82 * s);
+  path.lineTo(cx + 5 * s, base - 74 * s);
+  path.lineTo(cx + 8 * s, base - 64 * s);
+  path.lineTo(cx + 9 * s, base - 20 * s);
+  path.lineTo(cx + 15 * s, base - 24 * s);
+  path.lineTo(cx + 17 * s, base - 30 * s);
+  path.lineTo(cx + 19 * s, base - 22 * s);
+  path.lineTo(cx + 20 * s, base);
+  path.lineTo(cx + 44 * s, base + 6 * s);
+  path.lineTo(cx + 76 * s, base + 30 * s);
+  path.closePath();
+  return path;
 }
 
 function makeSkyMaterial(silhouettes: THREE.Texture): THREE.ShaderMaterial {
@@ -667,14 +716,43 @@ function makeSkyMaterial(silhouettes: THREE.Texture): THREE.ShaderMaterial {
 /** The meadow's grass over the moss texture, shared by the ground and the hills so a hill's foot matches. */
 const MEADOW_GRASS = 'vec3(2.0, 2.55, 1.15)';
 
-/** Open land the player can stand on; mountains rise from everything outside it. */
-function outsideDistance(x: number, z: number): number {
-  const outOf = (minX: number, maxX: number, minZ: number, maxZ: number) => {
-    const dx = Math.max(minX - x, 0, x - maxX);
-    const dz = Math.max(minZ - z, 0, z - maxZ);
-    return Math.hypot(dx, dz);
-  };
-  return Math.min(outOf(-240, 240, -92, 210), outOf(-94, 94, -292, -92));
+/**
+ * The walkable area's outline: the woods edge chain from shared/layout.ts, closed by the arena's ring round the
+ * north (the long way, behind the arena). The same outline is in tools/build-map.mjs.
+ */
+const PLAY_OUTLINE: number[] = (() => {
+  const points = [...WOODS_EDGE];
+  const n = points.length;
+  const start = Math.atan2(points[n - 1] - ARENA.z, points[n - 2] - ARENA.x);
+  let end = Math.atan2(points[1] - ARENA.z, points[0] - ARENA.x);
+  while (end < start) end += Math.PI * 2;
+  for (let i = 1; i < 48; i += 1) {
+    const a = start + ((end - start) * i) / 48;
+    points.push(ARENA.x + Math.cos(a) * ARENA.wallRadius, ARENA.z + Math.sin(a) * ARENA.wallRadius);
+  }
+  points.push(points[0], points[1]);
+  return points;
+})();
+
+function insidePlay(x: number, z: number): boolean {
+  let inside = false;
+  for (let i = 0; i + 3 < PLAY_OUTLINE.length; i += 2) {
+    const xi = PLAY_OUTLINE[i];
+    const zi = PLAY_OUTLINE[i + 1];
+    const xj = PLAY_OUTLINE[i + 2];
+    const zj = PLAY_OUTLINE[i + 3];
+    if (zi > z !== zj > z && x < ((xj - xi) * (z - zi)) / (zj - zi) + xi) inside = !inside;
+  }
+  return inside;
+}
+
+/**
+ * Meters outside the walkable land: 0 anywhere a player can stand (the woods inside the edge, and the arena).
+ * The land rises into wooded hills from everything past it. Exported for the world map's painter.
+ */
+export function outsideDistance(x: number, z: number): number {
+  if (insidePlay(x, z)) return 0;
+  return distToLine(PLAY_OUTLINE, x, z);
 }
 
 function terrainHash(x: number, z: number): number {
@@ -705,33 +783,44 @@ function ridges(x: number, z: number, frequency: number): number {
   }
   return total;
 }
-function terrainHeight(x: number, z: number): number {
+/** Ground height at a point. Flat wherever anyone can walk; wooded hills past the edge, mountains far off. */
+export function terrainHeight(x: number, z: number): number {
   const d = outsideDistance(x, z);
-  if (d < 3) return 0;
-  // Leave a saddle in the far north, so the sky behind the castle stays open.
-  const saddle = z < -100 ? 1 - 0.72 * Math.exp(-(x * x) / (150 * 150)) : 1;
-  const near = smooth(3, 46, d) * (10 + 48 * ridges(x, z, 0.018));
-  const far = smooth(30, 900, d) * (70 + 300 * ridges(x, z, 0.0042)) * saddle;
-  return near * (0.55 + 0.45 * saddle) + far;
+  if (d <= 0) return 0;
+  // A low bank of earth heaped against the outside of the arena's wall.
+  const fromArena = Math.hypot(x - ARENA.x, z - ARENA.z);
+  const rim = 1.1 * (1 - smooth(0.5, 5, Math.abs(fromArena - ARENA.wallRadius - 3))) * smooth(0.2, 2, d);
+  const near = smooth(2.5, 44, d) * (3 + 15 * ridges(x, z, 0.021));
+  const far = smooth(34, 900, d) * (70 + 280 * ridges(x, z, 0.0042));
+  return rim + near + far;
 }
 
-function makeGroundGeometry(): THREE.BufferGeometry {
-  // Fine near the play area and coarse out on the horizon.
-  const lines = (center: number) => {
+/** The ground's own mesh, and its height anywhere, read off the same triangles, so props stand on what is drawn. */
+interface Ground {
+  geometry: THREE.BufferGeometry;
+  heightAt: (x: number, z: number) => number;
+}
+
+function makeGround(): Ground {
+  // A 3 m grid over the map and the woods around it, growing coarser out to the horizon.
+  const { minX, maxX, minZ, maxZ } = MAP.bounds;
+  const lines = (from: number, to: number) => {
     const out: number[] = [];
-    for (let v = -290; v <= 290; v += 10) out.push(center + v);
-    let step = 10;
-    let edge = 290;
-    while (edge < 900) {
-      step *= 1.22;
-      edge += step;
-      out.push(center + edge);
-      out.unshift(center - edge);
+    for (let v = from; v <= to + 0.001; v += 3) out.push(v);
+    let step = 3;
+    let low = from;
+    let high = out[out.length - 1];
+    while (high - low < 1900) {
+      step = Math.min(step * 1.22, 90);
+      low -= step;
+      high += step;
+      out.push(high);
+      out.unshift(low);
     }
     return out;
   };
-  const xs = lines(0);
-  const zs = lines(-40);
+  const xs = lines(minX - 72, maxX + 72);
+  const zs = lines(minZ - 72, maxZ + 72);
   const positions = new Float32Array(xs.length * zs.length * 3);
   const heights = new Float32Array(xs.length * zs.length);
   let write = 0;
@@ -760,7 +849,33 @@ function makeGroundGeometry(): THREE.BufferGeometry {
   geometry.setAttribute('aHeight', new THREE.BufferAttribute(heights, 1));
   geometry.setIndex(indices);
   geometry.computeVertexNormals();
-  return geometry;
+
+  const find = (list: number[], v: number) => {
+    let low = 0;
+    let high = list.length - 2;
+    if (v <= list[0]) return 0;
+    if (v >= list[high + 1]) return high;
+    while (low < high) {
+      const mid = (low + high + 1) >> 1;
+      if (list[mid] <= v) low = mid;
+      else high = mid - 1;
+    }
+    return low;
+  };
+  const heightAt = (x: number, z: number) => {
+    const column = find(xs, x);
+    const row = find(zs, z);
+    const fx = Math.min(1, Math.max(0, (x - xs[column]) / (xs[column + 1] - xs[column])));
+    const fz = Math.min(1, Math.max(0, (z - zs[row]) / (zs[row + 1] - zs[row])));
+    const a = heights[row * xs.length + column];
+    const b = heights[row * xs.length + column + 1];
+    const c = heights[(row + 1) * xs.length + column];
+    const d = heights[(row + 1) * xs.length + column + 1];
+    // The same split as the triangles above: a, c, b and b, c, d.
+    if (fx + fz <= 1) return a + (b - a) * fx + (c - a) * fz;
+    return d + (c - d) * (1 - fx) + (b - d) * (1 - fz);
+  };
+  return { geometry, heightAt };
 }
 
 function distToLine(line: number[], x: number, z: number): number {
@@ -777,40 +892,41 @@ function distToLine(line: number[], x: number, z: number): number {
 }
 
 /**
- * Bakes which ground texture goes where into two small images, once, at load: a is road, dirt,
- * forest floor, paving; b is meadow, a large-scale light and dark, ash, and baked shade under props.
+ * Bakes which ground texture goes where into two small images, once, at load: a is road, dirt, forest floor,
+ * paving; b is mossy grass, a large-scale light and dark, scorched earth, and baked shade under solid things.
  */
 function bakeGroundMasks(): { a: THREE.DataTexture; b: THREE.DataTexture } {
-  const size = 512;
   const { minX, maxX, minZ, maxZ } = MAP.bounds;
-  const a = new Uint8Array(size * size * 4);
-  const b = new Uint8Array(size * size * 4);
-  const shade = new Float32Array(size * size);
-  const sx = (maxX - minX) / size;
-  const sz = (maxZ - minZ) / size;
+  // About half a meter a texel, either way.
+  const width = 384;
+  const height = 672;
+  const a = new Uint8Array(width * height * 4);
+  const b = new Uint8Array(width * height * 4);
+  const shade = new Float32Array(width * height);
+  const sx = (maxX - minX) / width;
+  const sz = (maxZ - minZ) / height;
 
   // Shade first: a soft dark blob under everything solid, so nothing floats on the ground.
-  const paint = (cx: number, cz: number, reach: number, strength: number, inside: (x: number, z: number) => number, into = shade) => {
+  const paint = (cx: number, cz: number, reach: number, strength: number, inside: (x: number, z: number) => number) => {
     const left = Math.max(0, Math.floor((cx - reach - minX) / sx));
-    const right = Math.min(size - 1, Math.ceil((cx + reach - minX) / sx));
+    const right = Math.min(width - 1, Math.ceil((cx + reach - minX) / sx));
     const top = Math.max(0, Math.floor((cz - reach - minZ) / sz));
-    const bottom = Math.min(size - 1, Math.ceil((cz + reach - minZ) / sz));
+    const bottom = Math.min(height - 1, Math.ceil((cz + reach - minZ) / sz));
     for (let row = top; row <= bottom; row += 1) {
       for (let column = left; column <= right; column += 1) {
         const value = inside(minX + (column + 0.5) * sx, minZ + (row + 0.5) * sz) * strength;
-        const key = row * size + column;
-        into[key] = 1 - (1 - into[key]) * (1 - value);
+        const key = row * width + column;
+        shade[key] = 1 - (1 - shade[key]) * (1 - value);
       }
     }
   };
   for (const collider of MAP.colliders) {
     if (collider.t === 'c') {
-      const reach = collider.r + 2.6;
-      paint(collider.x, collider.z, reach, 0.7, (x, z) => 1 - smooth(collider.r * 0.6, reach, Math.hypot(x - collider.x, z - collider.z)));
+      const reach = collider.r + 2.4;
+      paint(collider.x, collider.z, reach, 0.62, (x, z) => 1 - smooth(collider.r * 0.6, reach, Math.hypot(x - collider.x, z - collider.z)));
     } else {
-      if (collider.hw > 80) continue; // the mountain blocks
       const reach = Math.hypot(collider.hw, collider.hd) + 2.5;
-      paint(collider.x, collider.z, reach, 0.62, (x, z) => {
+      paint(collider.x, collider.z, reach, 0.6, (x, z) => {
         const dx = x - collider.x;
         const dz = z - collider.z;
         const lx = Math.abs(dx * collider.cos - dz * collider.sin) - collider.hw;
@@ -820,25 +936,13 @@ function bakeGroundMasks(): { a: THREE.DataTexture; b: THREE.DataTexture } {
     }
   }
 
-  // Leaf litter under the groves around the spawn and the meadow's copses.
-  const litter = new Float32Array(size * size);
-  for (const batch of MAP.props) {
-    if (batch.file !== 'forest' || !batch.node.startsWith('tree_') || batch.tilt || batch.y) continue;
-    for (let i = 0; i + 3 < batch.items.length; i += 4) {
-      const tx = batch.items[i];
-      const tz = batch.items[i + 1];
-      if (tz <= 112) continue;
-      paint(tx, tz, 4.5, 0.75, (x, z) => 1 - smooth(1, 4.5, Math.hypot(x - tx, z - tz)), litter);
-    }
-  }
-
   const trails = MAP.trails ?? [];
-  const arena = MAP.camps.find((camp) => camp.kind === 'bull_boss');
-  const zoneEdge =(x: number, z: number, x0: number, x1: number, z0: number, z1: number) =>
-    Math.min(x - x0, x1 - x, z - z0, z1 - z);
-  for (let row = 0; row < size; row += 1) {
+  const clearingOf = (name: string) => CLEARINGS.find((c) => c.name === name);
+  const camp = clearingOf('camp');
+  const tower = clearingOf('tower');
+  for (let row = 0; row < height; row += 1) {
     const z = minZ + (row + 0.5) * sz;
-    for (let column = 0; column < size; column += 1) {
+    for (let column = 0; column < width; column += 1) {
       const x = minX + (column + 0.5) * sx;
       const wobble = terrainNoise(x * 0.11, z * 0.11) * 2 - 1;
       const fine = terrainNoise(x * 0.5, z * 0.5) * 2 - 1;
@@ -846,39 +950,62 @@ function bakeGroundMasks(): { a: THREE.DataTexture; b: THREE.DataTexture } {
       let trail = Infinity;
       for (const line of trails) trail = Math.min(trail, distToLine(line, x, z));
 
-      const roadAmount = 1 - smooth(1.6, 3.6, road + fine * 1.2 + wobble * 0.6);
-      let dirt = Math.max(1 - smooth(2.6, 6.5, road + wobble * 2.4), 1 - smooth(0.9, 3.4, trail + wobble * 1.4 + fine * 0.5));
-      const forestAmount = smooth(-6, 12, zoneEdge(x, z, 60, 300, -120, 112) + wobble * 9);
-      const clearing = 1 - smooth(11, 22, Math.hypot(x - 150, z - 10) + wobble * 3);
-      const village = smooth(-4, 6, zoneEdge(x, z, -60, 60, 30, 110) + wobble * 5);
-      dirt = Math.max(dirt, village * (0.55 + wobble * 0.35));
-      const yard = smooth(-2, 3, zoneEdge(x, z, -90, 90, -190, -100));
-      const fromShrine = Math.hypot(x, z - 179);
-      // Solid paving about 8 m out, then broken flagstones with grass growing up between them.
-      const shrine = 1 - smooth(6.5, 9.5, fromShrine + wobble * 1.5);
-      const flags = (1 - smooth(8, 16, fromShrine + wobble * 3)) * smooth(-0.05, 0.25, fine + wobble * 0.3);
-      // Worn earth only close to the fire and across the great bull's ring; grass everywhere else in the south.
-      const shrineFringe = (1 - smooth(4, 8, Math.hypot(x, z - 176) + wobble * 2)) * (0.3 + fine * 0.15);
-      const ring = arena ? 1 - smooth(14, 27, Math.hypot(x - arena.x, z - arena.z) + wobble * 4) : 0;
-      dirt = Math.max(dirt, shrineFringe, ring * (0.75 + fine * 0.2));
-      const apron = 1 - smooth(5, 15, Math.hypot(x, z + 94) + wobble * 3);
-      const paved = Math.max(yard * (0.72 + fine * 0.28), shrine * 0.8, flags * 0.75, apron * 0.7);
-      const meadow = smooth(-6, 7, z - 112 + wobble * 7) * (1 - shrine * 0.8);
-      const ash = smooth(-5, 8, zoneEdge(x, z, -300, 60, -120, 30) + wobble * 6) * (1 - yard);
+      // The road: a worn cart track, with dirt shoulders and footpaths off to the clearings.
+      const roadAmount = 1 - smooth(2.2, 3.4, road + fine * 0.9 + wobble * 0.5);
+      let dirt = Math.max(1 - smooth(2.8, 5.6, road + wobble * 1.8), 1 - smooth(0.8, 2.6, trail + wobble * 1.2 + fine * 0.4));
 
-      const index = (row * size + column) * 4;
+      // Clearings are mossy grass; everywhere else under the trees is leaf litter.
+      let grass = 0;
+      for (const c of CLEARINGS) {
+        const d = Math.hypot(x - c.x, z - c.z) + wobble * 3;
+        grass = Math.max(grass, 1 - smooth(c.radius * 0.6, c.radius + 2, d));
+      }
+      const roadVerge = (1 - smooth(3, 7, road + wobble * 2)) * 0.5;
+      grass = Math.max(grass, roadVerge);
+      let forest = 1 - grass * 0.92;
+
+      // Packed earth round the fire at the forgotten camp, and below the sentinel tower.
+      if (camp) dirt = Math.max(dirt, (1 - smooth(4, 10, Math.hypot(x - camp.x, z - camp.z) + wobble * 3)) * 0.75);
+      if (tower) dirt = Math.max(dirt, (1 - smooth(6, 12, Math.hypot(x - tower.x, z - tower.z) + wobble * 3)) * (0.5 + fine * 0.2));
+
+      // The spawn's old paving round the grace, broken into flagstones with grass between them toward the rim.
+      const fromSpawn = Math.hypot(x - SPAWN.x, z - SPAWN.z);
+      const plaza = 1 - smooth(6, 9, fromSpawn + wobble * 1.4);
+      const flags = (1 - smooth(8, 17, fromSpawn + wobble * 3)) * smooth(-0.05, 0.25, fine + wobble * 0.3);
+
+      // Mistgate: a stone apron spreading from the gate, worn into the road.
+      const gateAlong = z - FOG_GATE.z;
+      const apronCore = (1 - smooth(5, 8, Math.abs(x) + wobble * 1.2)) * (1 - smooth(9, 15, gateAlong + wobble * 2)) * (gateAlong > -1 ? 1 : 0);
+      const apronFlags = (1 - smooth(8, 15, Math.hypot(x * 0.8, gateAlong - 6) + wobble * 3)) * smooth(-0.1, 0.2, fine + wobble * 0.3) * (gateAlong > -1 ? 1 : 0);
+
+      // The arena: flat worn stone laid in rings round its centre, scorched where the professor stamps.
+      const fromArena = Math.hypot(x - ARENA.x, z - ARENA.z);
+      const inArena = 1 - smooth(ARENA.wallRadius - 0.5, ARENA.wallRadius + 0.6, fromArena);
+      const seam = Math.abs(((fromArena / 4.2 + 0.5) % 1) - 0.5) * 4.2;
+      const rings = (1 - smooth(0.15, 0.45, seam)) * smooth(2.5, 4, fromArena);
+      const scorch = (1 - smooth(3, 15, fromArena + wobble * 3)) * 0.55 + (1 - smooth(0.6, 1.6, Math.abs(fromArena - 9) + wobble)) * 0.25;
+      // Everywhere else paving stays under 0.9; the arena's floor is 1, which the shader reads as laid stone.
+      const paved = Math.max(plaza * 0.85, flags * 0.75, apronCore * 0.82, apronFlags * 0.7, inArena);
+      dirt = Math.max(dirt * (1 - inArena), inArena * rings * 0.8, inArena * smooth(0.3, 0.9, fine + wobble * 0.5) * 0.35);
+      grass *= 1 - inArena;
+      forest *= 1 - inArena;
+      forest *= 1 - Math.max(plaza, apronCore) * 0.9;
+      // Ring bands of lighter and darker stone, so the floor reads as laid courses from above.
+      const band = inArena * (Math.floor(fromArena / 4.2) % 2 === 0 ? 0.08 : -0.06);
+
+      const index = (row * width + column) * 4;
       a[index] = roadAmount * 255;
       a[index + 1] = Math.min(1, dirt) * 255;
-      a[index + 2] = Math.max(forestAmount - clearing * 0.45, litter[row * size + column] * (1 - ring), 0) * 255;
+      a[index + 2] = Math.max(0, Math.min(1, forest)) * 255;
       a[index + 3] = Math.min(1, paved) * 255;
-      b[index] = meadow * 255;
-      b[index + 1] = (0.5 + wobble * 0.3 + fine * 0.12) * 255;
-      b[index + 2] = ash * 255;
-      b[index + 3] = (1 - shade[row * size + column]) * 255;
+      b[index] = Math.min(1, grass) * 255;
+      b[index + 1] = Math.min(1, Math.max(0, 0.5 + wobble * 0.3 + fine * 0.12 + band)) * 255;
+      b[index + 2] = Math.min(1, scorch * inArena) * 255;
+      b[index + 3] = (1 - shade[row * width + column]) * 255;
     }
   }
   const make = (data: Uint8Array) => {
-    const texture = new THREE.DataTexture(data, size, size, THREE.RGBAFormat);
+    const texture = new THREE.DataTexture(data, width, height, THREE.RGBAFormat);
     texture.magFilter = THREE.LinearFilter;
     texture.minFilter = THREE.LinearFilter;
     texture.needsUpdate = true;
@@ -944,17 +1071,21 @@ function makeGroundMaterial(textures: THREE.Texture[], hazeOpen: { value: number
        // and no tiling, where one layer looks like a trail of stepping stones.
        vec3 dirtFar = min(texture2D(uDirt, tile * 0.6).rgb, texture2D(uDirt, vec2(tile.y, -tile.x) * 0.23 + 0.31).rgb) * 1.3;
        vec3 dirtNear = min(texture2D(uDirt, tile * 1.2).rgb, texture2D(uDirt, vec2(-tile.y, tile.x) * 0.47 + 0.17).rgb) * 1.3;
-       ground = mix(ground, dirtFar * vec3(0.9, 0.84, 0.78), maskB.b);
        ground = mix(ground, texture2D(uForest, tile).rgb * vec3(0.72, 0.85, 0.62), maskA.b);
        ground = mix(ground, dirtNear * vec3(1.2, 1.05, 0.85), maskA.g);
        ground = mix(ground, texture2D(uRubble, tile * 0.8).rgb * vec3(1.05, 1.05, 1.0), maskA.a * 0.45);
-       ground = mix(ground, texture2D(uStone, tile * 0.9).rgb * vec3(1.15, 1.08, 0.98), maskA.a * 0.65);
+       // The arena's floor is the only paving at full strength: clean laid stone, with little moss.
+       float arenaStone = smoothstep(0.93, 0.99, maskA.a);
+       ground = mix(ground, texture2D(uStone, tile * 0.9).rgb * vec3(1.15, 1.08, 0.98), maskA.a * 0.65 + arenaStone * 0.3);
        // Old paving: moss creeps across the stones in patches.
-       float mossy = smoothstep(0.42, 0.75, maskB.g) * maskA.a;
+       float mossy = smoothstep(0.42, 0.75, maskB.g) * maskA.a * (1.0 - arenaStone * 0.8);
        ground = mix(ground, texture2D(uMoss, tile * 1.3).rgb * ${MEADOW_GRASS} * 0.75, mossy * 0.55);
        ground = mix(ground, texture2D(uRoad, tile * 1.4).rgb * vec3(1.35, 1.25, 1.1), maskA.r);
+       // Scorched stone where the professor's blows land, and a faint violet cast in the old soot.
+       ground = mix(ground, min(ground, dirtFar) * vec3(0.42, 0.38, 0.42), maskB.b);
        ground *= 3.0 * (0.72 + 0.56 * maskB.g) * mix(maskB.a, 1.0, 0.1);
-       float cliff = smoothstep(0.5, 6.0, vGroundHeight);
+       // The wooded hills past the edge keep their leaf litter; only the high crags turn to bare rock.
+       float cliff = smoothstep(14.0, 34.0, vGroundHeight);
        vec3 rock = texture2D(uStone, vGroundXz / 19.0).rgb * vec3(1.0, 0.93, 0.84);
        ground = mix(ground, rock * (0.75 + 0.5 * smoothstep(20.0, 160.0, vGroundHeight)), cliff);
        diffuseColor.rgb *= ground;`,
@@ -1086,7 +1217,8 @@ function makeHillMaterial(moss: THREE.Texture, stone: THREE.Texture, hazeOpen: {
       ${shader.fragmentShader}`.replace(
       '#include <map_fragment>',
       `vec2 tile = vHill.xz / 7.0;
-       vec3 grass = texture2D(uMoss, tile * 0.7).rgb * ${MEADOW_GRASS};
+       // Wooded hills: dark leaf litter and moss, not meadow, so they sit with the woods round them.
+       vec3 grass = texture2D(uMoss, tile * 0.7).rgb * vec3(0.95, 1.2, 0.8);
        vec3 rock = texture2D(uStone, tile * 0.9).rgb * vec3(1.15, 1.08, 0.98);
        diffuseColor.rgb *= mix(grass, rock, vHillRock) * 3.0;`,
     ).replace(
@@ -1446,17 +1578,19 @@ interface ZoneMood {
   motes: number;
   mist: number;
   shafts: number;
+  /** The color of the drifting motes and the shafts of light. */
+  glow: [number, number, number];
 }
-const DEFAULT_MOOD: ZoneMood = { tint: [0, 0, 0], tintAmount: 0, light: 1, motes: 0.9, mist: 0.55, shafts: 1 };
+const DEFAULT_MOOD: ZoneMood = { tint: [0, 0, 0], tintAmount: 0, light: 1, motes: 0.9, mist: 0.55, shafts: 1, glow: [1, 0.72, 0.3] };
 const MOODS: Record<string, Partial<ZoneMood>> = {
-  "Pilgrim's Rest": { motes: 1.4, mist: 0.5, light: 1.1 },
-  'Pale Meadow': { motes: 1.1, mist: 0.55, light: 1.25 },
-  'Forsaken Village': { tint: [90, 66, 48], tintAmount: 0.35, light: 0.9, motes: 0.5, mist: 0.6 },
-  'Ash Flats': { tint: [132, 104, 76], tintAmount: 0.3, light: 0.95, motes: 0.5, mist: 0.65 },
-  'Cursed Forest': { tint: [38, 46, 34], tintAmount: 0.86, light: 0.62, motes: 0.55, mist: 1.25, shafts: 0.85 },
-  'Sunken Graveyard': { tint: [52, 58, 62], tintAmount: 0.7, light: 0.7, motes: 0.3, mist: 1 },
-  'Fallen Citadel': { tint: [120, 86, 58], tintAmount: 0.22, light: 1, motes: 1, mist: 0.5 },
-  'Throne of Ash': { tint: [70, 40, 30], tintAmount: 0.4, light: 0.9, motes: 0.8, mist: 0.4 },
+  // Warm dusk round the first grace: gold light through the columns.
+  "Wanderer's Hearth": { tint: [150, 98, 60], tintAmount: 0.18, light: 1.1, motes: 1.4, mist: 0.5, shafts: 1.15 },
+  // Cold blue-green fog under the trees, darker, with pale spores drifting like fireflies.
+  'Whispering Woods': { tint: [30, 48, 52], tintAmount: 0.84, light: 0.6, motes: 1.25, mist: 1.2, shafts: 0.8, glow: [0.5, 0.95, 0.82] },
+  // The gate's golden haze spills out across the apron.
+  Mistgate: { tint: [178, 134, 66], tintAmount: 0.55, light: 0.95, motes: 1.6, mist: 0.9, shafts: 1.35, glow: [1, 0.8, 0.38] },
+  // Moonlit stone with a violet cast.
+  "Hartlof's Arena": { tint: [60, 50, 92], tintAmount: 0.62, light: 0.84, motes: 0.95, mist: 0.45, shafts: 0.95, glow: [0.78, 0.66, 1] },
 };
 
 /* ---------- The world ---------- */
@@ -1542,6 +1676,8 @@ export function createWorld({ withRocks = true, fixedPhase }: WorldOptions = {})
   let shafts: THREE.Mesh | null = null;
   let fireGroup: THREE.Object3D | null = null;
   let groundMesh: THREE.Object3D | null = null;
+  let groundShape: Ground | null = null;
+  let relicField: RelicField | null = null;
   let hillMesh: THREE.Object3D | null = null;
   /** Set for the map bake: update() stops touching the scene, and nothing is culled. */
   let topDown = false;
@@ -1559,7 +1695,7 @@ export function createWorld({ withRocks = true, fixedPhase }: WorldOptions = {})
   // Where the player was last told to be, so that update() with no arguments still works.
   let playerX: number = MAP.spawn.x;
   let playerZ: number = MAP.spawn.z;
-  const mood = { fogNear: 22, fogFar: 85, r: 0, g: 0, b: 0, tintAmount: 0, light: 1, motes: 1, mist: 0.5, shafts: 1 };
+  const mood = { fogNear: 22, fogFar: 85, r: 0, g: 0, b: 0, tintAmount: 0, light: 1, motes: 1, mist: 0.5, shafts: 1, gr: 1, gg: 0.72, gb: 0.3 };
   let moodStarted = false;
 
   let ready: Promise<void> = Promise.resolve();
@@ -1576,7 +1712,8 @@ export function createWorld({ withRocks = true, fixedPhase }: WorldOptions = {})
     const groundTextures = ['earth', 'moss', 'rubble', 'forest', 'dirt', 'stone', 'road'].map((name) =>
       loadGroundTexture(new THREE.TextureLoader(), name),
     );
-    const ground = new THREE.Mesh(makeGroundGeometry(), makeGroundMaterial(groundTextures, hazeOpen));
+    groundShape = makeGround();
+    const ground = new THREE.Mesh(groundShape.geometry, makeGroundMaterial(groundTextures, hazeOpen));
     textures.push(...groundTextures);
     ground.frustumCulled = false;
     scene.add(ground);
@@ -1591,13 +1728,23 @@ export function createWorld({ withRocks = true, fixedPhase }: WorldOptions = {})
 
     mist = buildMist(shared, 64);
     scene.add(mist);
-    shafts = buildShafts(shared, [
-      // Clearing, shrine and yard: x, y, z, width.
-      150, 0, 10, 7, 144, 0, 2, 5, 158, 0, 18, 5, 141, 0, 15, 4,
-      4, 0, 182, 5, -7, 0, 170, 6, 10, 0, 164, 4,
-      -8, 0, -124, 8, 10, 0, -132, 7, -3, 0, -146, 6, 26, 0, -118, 6, -28, 0, -150, 7,
-      -12, 0, 62, 5, 22, 0, 76, 5,
-    ]);
+    // Light falling into every clearing and across the arena: x, y, z, width.
+    const shaftSpots: number[] = [];
+    const shaftRandom = seededRandom(23);
+    for (const c of CLEARINGS) {
+      const count = c.radius > 15 ? 3 : 2;
+      for (let i = 0; i < count; i += 1) {
+        const angle = shaftRandom() * Math.PI * 2;
+        const r = c.radius * (0.15 + shaftRandom() * 0.45);
+        shaftSpots.push(c.x + Math.cos(angle) * r, 0, c.z + Math.sin(angle) * r, 4 + shaftRandom() * 3);
+      }
+    }
+    for (const [dx, dz, w] of [[-8, 6, 8], [10, -2, 7], [-3, -16, 6], [22, 10, 6], [-24, -18, 7], [4, 20, 5]]) {
+      shaftSpots.push(ARENA.x + dx, 0, ARENA.z + dz, w);
+    }
+    // Down the road, where the trees part over it.
+    for (const z of [62, 30, -2, -46]) shaftSpots.push((z % 3) - 1, 0, z, 4);
+    shafts = buildShafts(shared, shaftSpots);
     scene.add(shafts);
     const fireField = buildFires(shared, fires);
     scene.add(fireField.group);
@@ -1614,14 +1761,17 @@ export function createWorld({ withRocks = true, fixedPhase }: WorldOptions = {})
 
     const propsRoot = new THREE.Group();
     scene.add(propsRoot);
+    // The glowing computer-science relics are drawn from code, so they appear with the ground, before the models.
+    relicField = createRelics(scene, MAP.relics ?? []);
 
     const load = async () => {
       const loader = new GLTFLoader();
-      const [forest, castleFile, propsFile] = await Promise.all(
-        ['forest', 'castle', 'props'].map((name) => loader.loadAsync(`/models/world/${name}.glb`)),
-      );
+      // The world kit (gravestones and lanterns) only loads when the map uses it.
+      const names = MAP.props.some((batch) => batch.file === 'kit') ? ['forest', 'castle', 'props', 'kit'] : ['forest', 'castle', 'props'];
+      const [forest, castleFile, propsFile, kitFile] = await Promise.all(names.map((name) => loader.loadAsync(`/models/world/${name}.glb`)));
+      const loaded = kitFile ? [forest, castleFile, propsFile, kitFile] : [forest, castleFile, propsFile];
       if (disposed) {
-        for (const gltf of [forest, castleFile, propsFile]) {
+        for (const gltf of loaded) {
           gltf.scene.traverse((object) => {
             const mesh = object as THREE.Mesh;
             mesh.geometry?.dispose();
@@ -1650,10 +1800,12 @@ export function createWorld({ withRocks = true, fixedPhase }: WorldOptions = {})
         }
         return material;
       };
-      const files = { forest: forest.scene, castle: castleFile.scene, props: propsFile.scene };
+      const files: Record<string, THREE.Group> = { forest: forest.scene, castle: castleFile.scene, props: propsFile.scene };
+      if (kitFile) files.kit = kitFile.scene;
       const mortar = new THREE.MeshLambertMaterial({ color: new THREE.Color(0.035, 0.03, 0.026), side: THREE.DoubleSide });
       applyLook(mortar, {});
-      propSets = buildPropSets(files, propsRoot, materialFor, owned, mortar);
+      const heightAt = groundShape ? groundShape.heightAt : () => 0;
+      propSets = buildPropSets(files, propsRoot, materialFor, owned, mortar, heightAt);
 
       let stone: THREE.MeshStandardMaterial | null = null;
       castleFile.scene.traverse((object) => {
@@ -1724,7 +1876,7 @@ export function createWorld({ withRocks = true, fixedPhase }: WorldOptions = {})
       }
 
       // Every material made from the files is in `converted`; the originals are done with.
-      for (const gltf of [forest, castleFile, propsFile]) {
+      for (const gltf of loaded) {
         gltf.scene.traverse((object) => {
           const mesh = object as THREE.Mesh;
           if (!mesh.isMesh) return;
@@ -1759,7 +1911,7 @@ export function createWorld({ withRocks = true, fixedPhase }: WorldOptions = {})
   const updateMood = (dt: number) => {
     // Every zone pulls on the mood by how close the player is to it, so edges blend.
     let total = 0;
-    const sum = { near: 0, far: 0, r: 0, g: 0, b: 0, tintAmount: 0, light: 0, motes: 0, mist: 0, shafts: 0 };
+    const sum = { near: 0, far: 0, r: 0, g: 0, b: 0, tintAmount: 0, light: 0, motes: 0, mist: 0, shafts: 0, gr: 0, gg: 0, gb: 0 };
     for (const zone of MAP.zones) {
       const outside = Math.hypot(Math.max(zone.minX - playerX, 0, playerX - zone.maxX), Math.max(zone.minZ - playerZ, 0, playerZ - zone.maxZ));
       const inside = Math.min(playerX - zone.minX, zone.maxX - playerX, playerZ - zone.minZ, zone.maxZ - playerZ);
@@ -1777,6 +1929,9 @@ export function createWorld({ withRocks = true, fixedPhase }: WorldOptions = {})
       sum.motes += m.motes * weight;
       sum.mist += m.mist * weight;
       sum.shafts += m.shafts * weight;
+      sum.gr += m.glow[0] * weight;
+      sum.gg += m.glow[1] * weight;
+      sum.gb += m.glow[2] * weight;
     }
     if (total <= 0) return;
     const blend = moodStarted ? 1 - Math.exp(-dt * 1.6) : 1;
@@ -1791,6 +1946,9 @@ export function createWorld({ withRocks = true, fixedPhase }: WorldOptions = {})
     mood.motes += (sum.motes / total - mood.motes) * blend;
     mood.mist += (sum.mist / total - mood.mist) * blend;
     mood.shafts += (sum.shafts / total - mood.shafts) * blend;
+    mood.gr += (sum.gr / total - mood.gr) * blend;
+    mood.gg += (sum.gg / total - mood.gg) * blend;
+    mood.gb += (sum.gb / total - mood.gb) * blend;
   };
 
   const updateFireLights = (time: number) => {
@@ -1873,6 +2031,7 @@ export function createWorld({ withRocks = true, fixedPhase }: WorldOptions = {})
     hemisphere.color.copy(toColor(look.sky[2])).lerp(WHITE, 0.55);
 
     moteUniforms.uStrength.value = withRocks ? mood.motes : 0.6;
+    if (withRocks) (moteUniforms.uTint.value as THREE.Color).setRGB(mood.gr, mood.gg, mood.gb);
     if (mist) {
       const mistUniforms = (mist.material as THREE.ShaderMaterial).uniforms;
       mistUniforms.uStrength.value = 0.24 * mood.mist;
@@ -1881,9 +2040,11 @@ export function createWorld({ withRocks = true, fixedPhase }: WorldOptions = {})
     if (shafts) {
       const shaftUniforms = (shafts.material as THREE.ShaderMaterial).uniforms;
       shaftUniforms.uStrength.value = mood.shafts * (1 - look.darkness * 0.75);
+      (shaftUniforms.uTint.value as THREE.Color).setRGB(mood.gr, mood.gg * 0.96, mood.gb * 1.1);
     }
 
     if (withRocks) updateFireLights(time);
+    if (relicField) relicField.update(dt, shared.uCamera.value.x, shared.uCamera.value.z);
 
     for (const chest of chests.values()) {
       const target = chest.open ? LID_OPEN : 0;
@@ -1964,6 +2125,7 @@ export function createWorld({ withRocks = true, fixedPhase }: WorldOptions = {})
     dispose: () => {
       disposed = true;
       scene.onBeforeRender = () => {};
+      relicField?.dispose();
       scene.traverse((object) => {
         const mesh = object as THREE.Mesh;
         mesh.geometry?.dispose();

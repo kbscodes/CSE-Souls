@@ -34,28 +34,28 @@ export const CLASSES: readonly ClassDefinition[] = [
   {
     id: 'juggernaut',
     name: 'Juggernaut',
-    weaponType: 'Heavy axe or hammer',
+    weaponType: 'War hammer',
     summary: 'Slow, tough and hits very hard. Big swings can knock a group of enemies off balance.',
     baseStats: { strength: 18, dexterity: 7, arcane: 5, speed: 7, stamina: 13, health: 16 },
   },
   {
     id: 'duelist',
     name: 'Duelist',
-    weaponType: 'Sword or katana',
+    weaponType: 'Katana',
     summary: 'Fast, precise close-range fighter. Chains quick attacks and dodges.',
     baseStats: { strength: 11, dexterity: 16, arcane: 6, speed: 14, stamina: 12, health: 10 },
   },
   {
     id: 'arcanist',
     name: 'Mage',
-    weaponType: 'Staff and spells',
+    weaponType: 'Staff, wand or quarterstaff',
     summary: 'Deals huge magic damage from far away, but dies quickly if enemies reach it.',
     baseStats: { strength: 5, dexterity: 9, arcane: 19, speed: 10, stamina: 10, health: 8 },
   },
   {
     id: 'ranger',
     name: 'Ranger',
-    weaponType: 'Bow',
+    weaponType: 'Longbow',
     summary: 'Fights from a distance and keeps moving. The fastest class in the game.',
     baseStats: { strength: 8, dexterity: 17, arcane: 7, speed: 16, stamina: 11, health: 9 },
   },
@@ -63,6 +63,33 @@ export const CLASSES: readonly ClassDefinition[] = [
 
 export function findClass(id: unknown): ClassDefinition | undefined {
   return CLASSES.find((item) => item.id === id);
+}
+
+/**
+ * How many starting weapons each class can choose from. Only the Mage has a choice: the others carry one weapon
+ * each (the first entry of its list in shared/combat.ts WEAPONS and client/src/game/armory.ts ARMORY). The other
+ * entries stay in those lists for the labs, but no player can hold them.
+ */
+export const WEAPON_CHOICES: Readonly<Record<ClassId, number>> = {
+  juggernaut: 1,
+  duelist: 1,
+  arcanist: 3,
+  ranger: 1,
+};
+
+/**
+ * The weapon a save really uses. An old save may hold a variant its class no longer offers (a Juggernaut with the
+ * mace, say): it gets the class's first weapon instead. Never throws, whatever it's given.
+ */
+export function clampVariant(classId: ClassId, variant: number): number {
+  const choices = WEAPON_CHOICES[classId] ?? 1;
+  return Number.isInteger(variant) && variant >= 0 && variant < choices ? variant : 0;
+}
+
+/** appearance with its variant made one this class can hold. The server runs every loaded or saved look through this. */
+export function normalizeAppearance(classId: ClassId, appearance: Appearance): Appearance {
+  const variant = clampVariant(classId, appearance.variant);
+  return variant === appearance.variant ? appearance : { ...appearance, variant };
 }
 
 /** Choices are small integers into fixed lists, so nothing free-form ever reaches other players. */
@@ -82,7 +109,7 @@ export interface Appearance {
   headgear: number;
   /** 0 is off, 1 is worn. */
   shoulders: number;
-  /** Which starting weapon. */
+  /** Which starting weapon, for the classes that have a choice (WEAPON_CHOICES). Always 0 for the others. */
   variant: number;
 }
 

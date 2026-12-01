@@ -39,7 +39,7 @@ const SPRING_DAMPING = 20;
 const SPRING_STEP = 1 / 120;
 
 export class CameraFx {
-  /** A settings flag: cuts shake and sway to about a third. Saved in the browser. */
+  /** True when shake is turned down (low or off). Read only; set it with setShakeScale or setReduceShake. */
   reduceShake: boolean;
   /** The time scale from the most recent apply(), for character animation. */
   timeScale = 1;
@@ -67,6 +67,9 @@ export class CameraFx {
   private baseFov = 0;
   private appliedFov = 0;
 
+  /** How much shake, recoil, push and lens kick get through: 1 full, 0.3 low, 0 none. Hitstop and slow motion ignore it. */
+  private shakeScale = 1;
+
   constructor() {
     let saved = false;
     try {
@@ -75,10 +78,22 @@ export class CameraFx {
       // Private browsing can refuse storage.
     }
     this.reduceShake = saved;
+    this.shakeScale = saved ? REDUCED_SHAKE_SCALE : 1;
   }
 
+  /**
+   * The settings screen's screen shake: 1 on, 0.3 low, 0 off (SHAKE_SCALE in settings.ts). Scales trauma
+   * shake, recoil, push and fov kicks; 0 removes them all. Hitstop and slow motion are not affected.
+   */
+  setShakeScale(scale: number): void {
+    this.shakeScale = Number.isFinite(scale) ? Math.min(1, Math.max(0, scale)) : 1;
+    this.reduceShake = this.shakeScale < 1;
+  }
+
+  /** Older toggle, kept for old callers: on is the low setting (0.3), off is full (1). */
   setReduceShake(on: boolean): void {
     this.reduceShake = on;
+    this.shakeScale = on ? REDUCED_SHAKE_SCALE : 1;
     try {
       localStorage.setItem(SHAKE_KEY, on ? '1' : '0');
     } catch {
@@ -166,7 +181,7 @@ export class CameraFx {
     this.updateTime(seconds);
 
     const noMotion = this.reducedMotion.matches;
-    const scale = noMotion ? 0 : this.reduceShake ? REDUCED_SHAKE_SCALE : 1;
+    const scale = noMotion ? 0 : this.shakeScale;
 
     this.clock += seconds * NOISE_SPEED;
     this.trauma = Math.max(0, this.trauma - TRAUMA_DRAIN * seconds * (0.6 + this.trauma * 0.5));

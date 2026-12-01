@@ -1,65 +1,170 @@
 {
-  "bpm": 112,
-  "beatSeconds": 0.5357142857142857,
-  "barSeconds": 2.142857142857143,
-  "loopBars": 24,
-  "decoderOffsetSeconds": 0.0,
+  "version": 2,
+  "title": "Hartlof The Bull",
+  "bpm": 114,
+  "barSeconds": 2.105263,
+  "loopBars": 12,
   "loopStart": 0.5,
-  "loopEnd": 51.928571,
-  "firstBeatAfterLoopStart": 0.004399,
-  "introHitAt": 4.290113,
-  "stingerHitAt": 0.62,
-  "chords": [
-    "Dm",
-    "Dm",
-    "Dm",
-    "Dm",
-    "Dm",
-    "Dm",
-    "Dm",
-    "Dm",
-    "Dm",
-    "Dm",
-    "Dm",
-    "Dm",
-    "Dm",
-    "Bb",
-    "Dm",
-    "Fm",
-    "Fm",
-    "Bbm",
-    "C#",
-    "Fm",
-    "Fm",
-    "Bbm",
-    "Dm",
-    "Gm"
-  ],
-  "source": {
-    "title": "Final Battle of the Dark Wizards",
-    "author": "Kevin MacLeod (incompetech.com)",
-    "license": "CC BY 4.0",
-    "licenseUrl": "https://creativecommons.org/licenses/by/4.0/",
-    "sectionSeconds": [
-      131.139,
-      182.5676
-    ]
+  "loopEnd": 25.763152,
+  "firstBeatAfterLoopStart": 0.0,
+  "introHitAt": 4.310522,
+  "format": "m4a",
+  "files": {
+    "low": "boss-low.m4a",
+    "main": "boss-main.m4a",
+    "high": "boss-high.m4a",
+    "p2": "boss-p2.m4a",
+    "intro": "boss-intro.m4a",
+    "stinger": "boss-stinger-stun.m4a",
+    "outro": "boss-outro.m4a",
+    "victory": "boss-victory.m4a"
   },
-  "seam": {
-    "boss-low": {
-      "jump": 0.00154,
-      "p50": 0.00125,
-      "p99": 0.00382
+  "key": "F minor",
+  "source": "\"Five Armies\" by Kevin MacLeod (incompetech.com), licensed under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). Edited and layered by tools/build-boss-music-five-armies.py.",
+  "sourceBars": {
+    "loop": [
+      54,
+      65
+    ],
+    "intro": [
+      52,
+      53
+    ],
+    "outro": 70
+  },
+  "measured": {
+    "layers": {
+      "low": {
+        "decoderLagSamples": 0,
+        "seamStep": 0.00357,
+        "step99_9": 0.00409,
+        "rmsBeforeDb": -17.73,
+        "rmsAfterDb": -19.39,
+        "periodicCorrelation": 0.99995,
+        "peakDecodedDb": -8.71,
+        "rmsDb": -22.94,
+        "bytes": 259678
+      },
+      "main": {
+        "decoderLagSamples": 0,
+        "seamStep": 0.02286,
+        "step99_9": 0.20545,
+        "rmsBeforeDb": -20.57,
+        "rmsAfterDb": -19.21,
+        "periodicCorrelation": 0.99477,
+        "peakDecodedDb": -6.44,
+        "rmsDb": -19.0,
+        "bytes": 652314
+      },
+      "high": {
+        "decoderLagSamples": 0,
+        "seamStep": 0.00125,
+        "step99_9": 0.08555,
+        "rmsBeforeDb": -23.65,
+        "rmsAfterDb": -19.69,
+        "periodicCorrelation": 0.99814,
+        "peakDecodedDb": -12.23,
+        "rmsDb": -23.21,
+        "bytes": 439445
+      },
+      "p2": {
+        "decoderLagSamples": 0,
+        "seamStep": 0.00739,
+        "step99_9": 0.07583,
+        "rmsBeforeDb": -27.91,
+        "rmsAfterDb": -16.47,
+        "periodicCorrelation": 0.97625,
+        "peakDecodedDb": -11.84,
+        "rmsDb": -22.06,
+        "bytes": 523428
+      }
     },
-    "boss-main": {
-      "jump": 0.02464,
-      "p50": 0.01536,
-      "p99": 0.12889
+    "oneShots": {
+      "intro": {
+        "lufs": -14.22,
+        "peakDb": -1.5,
+        "peakDecodedDb": -1.26,
+        "bytes": 120982
+      },
+      "stinger": {
+        "lufs": -14.0,
+        "peakDb": -3.63,
+        "peakDecodedDb": -3.59,
+        "bytes": 27713
+      },
+      "outro": {
+        "lufs": -15.62,
+        "peakDb": -1.5,
+        "peakDecodedDb": -1.59,
+        "bytes": 88837
+      },
+      "victory": {
+        "lufs": -17.0,
+        "peakDb": -6.48,
+        "peakDecodedDb": -6.45,
+        "bytes": 111517
+      }
     },
-    "boss-high": {
-      "jump": 0.03315,
-      "p50": 0.0177,
-      "p99": 0.16379
+    "mixes": {
+      "low+main": {
+        "lufs": -14.5,
+        "rmsDb": -17.25,
+        "peakDb": -6.56,
+        "decodedPeakDb": -6.57,
+        "decodedSeam": {
+          "seamStep": 0.02405,
+          "step99_9": 0.20543,
+          "rmsBeforeDb": -15.82,
+          "rmsAfterDb": -15.96,
+          "periodicCorrelation": 0.99819
+        }
+      },
+      "low+main+high": {
+        "lufs": -13.49,
+        "rmsDb": -16.15,
+        "peakDb": -3.74,
+        "decodedPeakDb": -4.03,
+        "decodedSeam": {
+          "seamStep": 0.0253,
+          "step99_9": 0.27432,
+          "rmsBeforeDb": -14.62,
+          "rmsAfterDb": -14.28,
+          "periodicCorrelation": 0.99844
+        }
+      },
+      "low+main+p2": {
+        "lufs": -12.91,
+        "rmsDb": -15.6,
+        "peakDb": -3.5,
+        "decodedPeakDb": -3.49,
+        "decodedSeam": {
+          "seamStep": 0.01666,
+          "step99_9": 0.22192,
+          "rmsBeforeDb": -15.23,
+          "rmsAfterDb": -14.13,
+          "periodicCorrelation": 0.99728
+        }
+      },
+      "low+main+high+p2": {
+        "lufs": -12.21,
+        "rmsDb": -14.87,
+        "peakDb": -1.66,
+        "decodedPeakDb": -2.02,
+        "decodedSeam": {
+          "seamStep": 0.01791,
+          "step99_9": 0.28696,
+          "rmsBeforeDb": -14.22,
+          "rmsAfterDb": -13.0,
+          "periodicCorrelation": 0.99767
+        }
+      }
+    },
+    "seamBeforeEncoding": {
+      "seamStep": 0.01144,
+      "step99_9": 0.52605,
+      "rmsBeforeDb": -8.53,
+      "rmsAfterDb": -8.61,
+      "periodicCorrelation": 1.0
     }
   }
 }

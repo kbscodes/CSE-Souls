@@ -10,6 +10,8 @@
  *   Shoulders from the chest: [±0.21, 0.145, -0.07].
  */
 
+import { HEAVIES, heavyShares } from '../../../../shared/combat';
+
 export type Vec3 = readonly [number, number, number];
 
 /** How a segment moves from the previous key to this one. */
@@ -105,6 +107,12 @@ export interface AttackKey extends Partial<Pose> {
   impact?: boolean;
   /** Moves the second item, such as a shield or a book, instead of leaving it at its stance. */
   off?: ItemPose;
+  /**
+   * Heavy attacks only: the charging pose. Exactly one key per heavy, with `at` equal to heavyShares(heavy).hold
+   * in shared/combat.ts. While the button is held the keys stop here, and the pose trembles and leans toward
+   * HeavyMoves.chargedPose as the charge grows.
+   */
+  hold?: boolean;
 }
 
 export interface Attack {
@@ -118,6 +126,51 @@ export interface Attack {
 
 /** Critical length and impact share; shared/combat.ts is the one source so server and animation agree. */
 export { CRITICAL_SECONDS, CRITICAL_IMPACT_AT } from '../../../../shared/combat';
+
+/**
+ * A heavy attack: one sequence of keys over the uncharged heavy (windup, release and recover, Derived.heavySeconds),
+ * with a hold key where it waits while the button is held. Keys start from the idle stance and, after the last
+ * key, head back to it, like an attack's. The impact key goes at heavyShares(heavy).hit.
+ */
+export interface HeavyMoves {
+  /** A clip under the keys. Leave it out for the neutral body, as most attacks do. */
+  clip?: string;
+  keys: AttackKey[];
+  /** Named moments for the effects, as shares of the keys like `at`. 'hold' and 'impact' are always there. */
+  marks?: Record<string, number>;
+  /** How far the grip, hips and head tremble at a full charge, in meters. Millimetres for a still blade, a couple of centimetres for a hammer. */
+  chargeShake?: number;
+  /** Where the hold key's pose goes by a full charge: deeper knees, a lean in, a longer draw. Only the fields it names change. */
+  chargedPose?: Partial<Pose>;
+}
+
+/** Where the parts of a heavy fall in its keys' time, straight from the rules, so the hold and impact keys land exactly. */
+export interface HeavyTimeline {
+  /** The hold key's `at`. */
+  hold: number;
+  /** The impact key's `at`. */
+  hit: number;
+  /** A share of the way through the windup, from 0 to 1, as a key time. */
+  windup: (share: number) => number;
+  /** A share of the way from the hold to the impact. */
+  release: (share: number) => number;
+  /** A share of the way from the impact to the end. */
+  recover: (share: number) => number;
+}
+
+export function heavyTimeline(id: number): HeavyTimeline {
+  const heavy = HEAVIES[id];
+  const { hold, hit } = heavy ? heavyShares(heavy) : { hold: 0.4, hit: 0.5 };
+  // Rounded away from the hold and impact keys, so no other key can land on top of either by accident.
+  const round = (t: number) => Math.round(t * 1e5) / 1e5;
+  return {
+    hold,
+    hit,
+    windup: (share) => (share >= 1 ? hold : round(share * hold)),
+    release: (share) => (share <= 0 ? hold : share >= 1 ? hit : round(hold + share * (hit - hold))),
+    recover: (share) => (share <= 0 ? hit : share >= 1 ? 1 : round(hit + share * (1 - hit))),
+  };
+}
 
 /** Where the whole character is, on top of the keys: for dashes and leaps. */
 export interface RootKey {
@@ -224,6 +277,8 @@ export interface WeaponMoves {
   attacks: Attack[];
   /** The critical on a stunned boss. Without one, the first attack is stretched to its length, its impact moved to CRITICAL_IMPACT_AT. */
   critical?: CriticalMoves;
+  /** The heavy attack (shared/combat.ts HEAVIES). Without one, a heavy holds the idle stance. */
+  heavy?: HeavyMoves;
 }
 
 export type AxisName = '+x' | '-x' | '+y' | '-y' | '+z' | '-z';

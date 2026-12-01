@@ -7,7 +7,9 @@ import {
   DEFAULT_APPEARANCE,
   STAT_INFO,
   STAT_KEYS,
+  WEAPON_CHOICES,
   findClass,
+  normalizeAppearance,
   type Appearance,
   type ClassId,
 } from '../../../shared/classes';
@@ -25,6 +27,22 @@ import { padFocus, type PadNavDetail } from '../ui/padNav';
 import '../styles/site-pad.css';
 
 const MAX_STAT = 20;
+
+/** How many starting weapons this class can pick from. Only the Mage has a choice. */
+function weaponChoices(classId: ClassId): number {
+  return WEAPON_CHOICES[classId] ?? 1;
+}
+
+/**
+ * The appearance rows for this class. The weapon row only shows when the class has a real choice, and then only
+ * with the weapons it can hold, whatever the model's own list says.
+ */
+function optionsFor(classId: ClassId, appearance: Appearance): AppearanceOption[] {
+  const choices = weaponChoices(classId);
+  return appearanceOptions(classId, appearance)
+    .filter((option) => option.key !== 'variant' || choices > 1)
+    .map((option) => (option.key === 'variant' ? { ...option, choices: option.choices.slice(0, choices) } : option));
+}
 
 type Step = 'class' | 'customize';
 
@@ -155,7 +173,8 @@ export default function CreatePage() {
       ({ character }) => {
         if (character) {
           setClassId(character.classId as ClassId);
-          setAppearance(character.appearance);
+          // A weapon this class no longer offers comes back as its one weapon.
+          setAppearance(normalizeAppearance(character.classId as ClassId, character.appearance));
           setIsEditing(true);
         }
       },
@@ -175,7 +194,7 @@ export default function CreatePage() {
     setSaving(true);
     setError(null);
     try {
-      await api.saveCharacter(classId, appearance, slot);
+      await api.saveCharacter(classId, normalizeAppearance(classId, appearance), slot);
       await refresh();
       sound.play('gate');
       navigate('/play');
@@ -288,8 +307,9 @@ export default function CreatePage() {
           <>
             <h1>Customize your {definition.name}</h1>
             <Divider />
+            {weaponChoices(classId) <= 1 && <p className="create__weapon-line">Weapon: {definition.weaponType}</p>}
             <div className="options">
-              {appearanceOptions(classId, appearance).map((option, index) => (
+              {optionsFor(classId, appearance).map((option, index) => (
                 <OptionRow
                   key={option.key}
                   option={option}
@@ -305,7 +325,7 @@ export default function CreatePage() {
 
       <aside className="create__panel create__panel--right">
         <h2>{definition.name}</h2>
-        <p className="create__weapon">{definition.weaponType}</p>
+        <p className="create__weapon">{weaponChoices(classId) > 1 ? definition.weaponType : `Weapon: ${definition.weaponType}`}</p>
         <p className="create__summary">{definition.summary}</p>
         <Divider />
         <h3>Starting stats</h3>
