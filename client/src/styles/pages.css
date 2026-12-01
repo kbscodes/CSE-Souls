@@ -1401,6 +1401,14 @@
   color: var(--gold-pale);
 }
 
+.nameplate--party strong {
+  color: #a8e1ce;
+}
+
+.nameplate--party strong::before {
+  content: '◆ ';
+}
+
 .nameplate small {
   font-size: 0.8rem;
   color: var(--text-2);
@@ -1526,6 +1534,52 @@
   font-size: 1.15rem;
   font-weight: 500;
   color: var(--gold-pale);
+}
+
+.game__party-hud {
+  position: absolute;
+  top: 18px;
+  left: 24px;
+  width: min(42vw, 210px);
+  color: var(--gold-pale);
+  text-shadow: 0 1px 3px #000;
+  overflow-wrap: anywhere;
+}
+
+.game__party-hud ul,
+.game__party-menu ul {
+  display: grid;
+  gap: 6px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.game__party-hud p {
+  margin-top: 6px;
+}
+
+.game__party-health {
+  height: 6px;
+  margin-top: 2px;
+  background: #141311;
+  box-shadow: inset 0 0 0 1px rgba(201, 164, 92, 0.45);
+}
+
+.game__party-health span {
+  display: block;
+  height: 100%;
+  background: #87bea9;
+  transition: width 0.12s ease-out;
+}
+
+.game__party-eliminated {
+  opacity: 0.65;
+}
+
+.game__party-countdown {
+  font-family: var(--font-display);
+  font-weight: 600;
 }
 
 .game__online {
@@ -2082,6 +2136,41 @@
 
 .game__menu-card h1 {
   font-size: 1.9rem;
+}
+
+.game__duel-menu,
+.game__party-menu {
+  display: grid;
+  justify-items: center;
+  gap: 8px;
+  width: 100%;
+  text-align: center;
+}
+
+.game__duel-menu h2,
+.game__party-menu h2 {
+  font-size: 1rem;
+}
+
+.game__party-menu {
+  padding-top: 12px;
+  border-top: 1px solid rgba(201, 164, 92, 0.35);
+}
+
+.game__party-menu ul {
+  width: 100%;
+}
+
+.game__party-menu li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  text-align: left;
+}
+
+.game__party-menu select {
+  max-width: 100%;
 }
 
 .game__keys {

@@ -1,6 +1,7 @@
 /** Messages sent over the game's WebSocket. */
 import type { Appearance, ClassId, StatKey, Stats } from './classes.js';
 import type { SimState } from './sim.js';
+import type { PartyAction, PartyUpdate } from './party.js';
 
 export interface PlayerInfo {
   id: number;
@@ -275,6 +276,7 @@ export type GameEvent =
   | { k: 'critHit'; by: number; c: number; x: number; z: number; dmg: number; kill: 0 | 1 }
   /** Boss c got up: its stun is over. */
   | { k: 'bossRise'; c: number }
+  /** A player was hit in a solo duel or a party battle. */
   | { k: 'duelHit'; v: number; x: number; z: number; yaw: number; dmg: number }
   | { k: 'death'; v: number }
   | { k: 'respawn'; v: number }
@@ -284,6 +286,11 @@ export type GameEvent =
 export type RefusalReason =
   | 'duel_unavailable'
   | 'duel_in_progress'
+  | 'party_unavailable'
+  | 'party_full'
+  | 'party_leader_only'
+  | 'party_battle_unavailable'
+  | 'party_battle_in_progress'
   | 'enemies_near'
   | 'interrupted'
   | 'grace_full'
@@ -310,6 +317,7 @@ export type DuelAction =
 export type DuelStatus = Extract<ServerMessage, { t: 'duel' }>;
 
 export type ServerMessage =
+  | PartyUpdate
   | {
       t: 'duel';
       id: number;
@@ -355,6 +363,7 @@ export type ServerMessage =
 
 export type ClientMessage =
   | DuelAction
+  | PartyAction
   | {
       t: 'i';
       /** seq, mx, mz, yaw, flags */

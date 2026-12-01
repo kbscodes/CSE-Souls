@@ -8,6 +8,7 @@ import { findGrace, GRACE_REST_RANGE, TRAVEL_BLOCK_TEXT, travelBlock, type Trave
 import { BOSS_GRACE_ID, FOG_GATE } from '../../../shared/layout';
 import { MAP } from '../../../shared/mapData';
 import type { MapGrace } from '../../../shared/mapTypes';
+import type { PartyAction, PartyRoster, PartyUpdate } from '../../../shared/party';
 import type { BossSnapshot, CreatureSnapshot, DuelAction, DuelStatus, GameEvent, PlayerInfo, RefusalReason } from '../../../shared/protocol';
 import { DRINK_HEAL_TIME, HEAVY_CHARGING, HEAVY_NONE, JUMP_SECONDS, animationFor, deriveStats, isWindingUp, jumpHeight, type AnimationId, type Derived } from '../../../shared/sim';
 import { getSettings, outputScaleFor, SHAKE_SCALE, subscribeSettings, updateSettings, type Settings } from '../settings';
@@ -240,6 +241,11 @@ const ACHIEVEMENT_NAMES: Record<string, string> = {
 const REFUSAL_TEXT: Record<RefusalReason, string> = {
   duel_unavailable: 'Both players must be standing and available to duel.',
   duel_in_progress: 'Finish or forfeit your duel first.',
+  party_unavailable: 'That party action is unavailable right now.',
+  party_full: 'The party is full.',
+  party_leader_only: 'Only the party leader can do that.',
+  party_battle_unavailable: 'Both parties need the same number of standing players who are free to fight.',
+  party_battle_in_progress: 'Finish the party battle or leave your party first.',
   enemies_near: 'Enemies are too close to rest there.',
   interrupted: 'Something disturbed your rest.',
   grace_full: 'Every seat at that Binary Grace is taken.',
@@ -261,7 +267,14 @@ export interface MapView {
   others: Array<{ x: number; z: number; name: string }>;
 }
 
+export interface PartyVitals {
+  id: number;
+  health: number;
+  maxHealth: number;
+}
+
 export interface HudState {
+  partyVitals: PartyVitals[];
   opponents: Pick<PlayerInfo, 'id' | 'username'>[];
   health: number;
   maxHealth: number;
@@ -367,6 +380,7 @@ export interface GameCallbacks {
   onStatus: (status: ConnectionStatus) => void;
   onHud: (hud: HudState) => void;
   onDuel?: (status: DuelStatus) => void;
+  onParty?: (update: PartyUpdate) => void;
   onPointerLock: (locked: boolean) => void;
   /** pulse is true when dust just arrived, so the counter can react. */
   onBinaryDust: (amount: number, pulse: boolean) => void;
@@ -537,6 +551,7 @@ export class GameClient {
   private readonly camera = new THREE.PerspectiveCamera(58, 1, 0.1, 1000);
   private readonly connection: GameConnection;
   private readonly avatars = new Map<number, Avatar>();
+  private partyRoster: PartyRoster | null = null;
   private readonly keys = new Set<string>();
   private readonly cameraTarget = new THREE.Vector3(0, 1.3, 0);
   private readonly projected = new THREE.Vector3();
@@ -686,7 +701,10 @@ export class GameClient {
     this.connection = new GameConnection({
       onStatus: (status) => {
         // Reconnecting brings back a different world state, so nothing from the old one is kept.
-        if (status !== 'open') this.lockOn.release();
+        if (status !== 'open') {
+          this.lockOn.release();
+          this.setPartyRoster(null);
+        }
         callbacks.onStatus(status);
       },
       onWelcome: (myId, players, dust, chests, graces) => this.onWelcome(myId, players, dust, chests, graces),
@@ -707,6 +725,10 @@ export class GameClient {
       onUpgraded: (stat) => this.onUpgraded(stat),
       onRefused: (reason) => this.onRefused(reason),
       onDuel: (status) => this.callbacks.onDuel?.(status),
+      onParty: (update) => {
+        if (update.t === 'partyState') this.setPartyRoster(update.party);
+        this.callbacks.onParty?.(update);
+      },
     });
 
     this.resizeObserver = new ResizeObserver(() => this.resize());
@@ -791,6 +813,10 @@ export class GameClient {
   }
 
   duel(action: DuelAction): void {
+    this.connection.send(action);
+  }
+
+  partyAction(action: PartyAction): void {
     this.connection.send(action);
   }
 
@@ -1007,9 +1033,16 @@ export class GameClient {
     }
   }
 
+  private setPartyRoster(roster: PartyRoster | null): void {
+    this.partyRoster = roster;
+    const ids = new Set(roster?.members.map(({ id }) => id));
+    for (const avatar of this.avatars.values()) avatar.plate.classList.toggle('nameplate--party', ids.has(avatar.id));
+  }
+
   private addAvatar(player: PlayerInfo): void {
     const plate = document.createElement('div');
     plate.className = 'nameplate';
+    plate.classList.toggle('nameplate--party', this.partyRoster?.members.some(({ id }) => id === player.id) ?? false);
     if (player.avatarUrl) {
       const picture = document.createElement('img');
       picture.src = player.avatarUrl;
@@ -2577,7 +2610,14 @@ export class GameClient {
       const { state, derived, players, pingMs } = this.connection;
       this.checkStun();
       if (state && derived) {
+        // Party health comes from the same authoritative snapshots as the rest of the HUD.
+        const partyVitals = this.partyRoster?.members.flatMap(({ id }) => {
+          const health = players.get(id)?.health;
+          const maxHealth = this.avatars.get(id)?.derived.maxHealth;
+          return health == null || maxHealth === undefined ? [] : [{ id, health, maxHealth }];
+        }) ?? [];
         this.callbacks.onHud({
+          partyVitals,
           health: state.health,
           maxHealth: derived.maxHealth,
           magic: state.magic,

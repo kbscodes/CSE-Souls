@@ -1,6 +1,7 @@
 import type { StatKey } from '../../../shared/classes';
 import { weaponFor } from '../../../shared/combat';
 import { MAP } from '../../../shared/mapData';
+import type { PartyUpdate } from '../../../shared/party';
 import type {
   BossSnapshot,
   ClientMessage,
@@ -76,6 +77,7 @@ export interface RemoteFrame {
 export interface NetPlayer {
   info: PlayerInfo;
   frames: RemoteFrame[];
+  health: number | null;
 }
 
 export type ConnectionStatus = 'connecting' | 'open' | 'lost' | 'replaced' | 'expired' | 'no_character';
@@ -105,6 +107,7 @@ export interface NetEvents {
   onUpgraded: (stat: StatKey) => void;
   onRefused: (reason: RefusalReason) => void;
   onDuel: (status: DuelStatus) => void;
+  onParty: (update: PartyUpdate) => void;
 }
 
 /**
@@ -214,7 +217,7 @@ export class GameConnection {
         this.events.onStatus('open');
         break;
       case 'join':
-        this.players.set(message.player.id, { info: message.player, frames: [] });
+        this.players.set(message.player.id, { info: message.player, frames: [], health: null });
         this.events.onJoin(message.player);
         break;
       case 'leave':
@@ -245,6 +248,11 @@ export class GameConnection {
         break;
       case 'upgraded':
         this.events.onUpgraded(message.stat);
+        break;
+      case 'partyState':
+      case 'partyDirectory':
+      case 'partyBattle':
+        this.events.onParty(message);
         break;
       case 'duel':
         this.events.onDuel(message);
@@ -287,7 +295,7 @@ export class GameConnection {
     this.pending = [];
     this.sentAt.clear();
     this.seq = 0;
-    for (const info of infos) this.players.set(info.id, { info, frames: [] });
+    for (const info of infos) this.players.set(info.id, { info, frames: [], health: null });
 
     const mine = this.players.get(you)!;
     // The same weapon numbers the server uses, or predicted attacks would run the wrong length and cost.
@@ -306,12 +314,13 @@ export class GameConnection {
     const now = performance.now();
     for (const entry of entries) {
       const id = entry[0];
+      const player = this.players.get(id);
+      if (!player) continue;
+      player.health = entry[12];
       if (id === this.myId) {
         this.reconcile(ack, entry);
         continue;
       }
-      const player = this.players.get(id);
-      if (!player) continue;
       player.frames.push({
         time: now,
         x: entry[1],

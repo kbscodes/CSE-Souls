@@ -20,12 +20,16 @@ import {
   type ClassId,
 } from '../../shared/classes.js';
 import { MAP } from '../../shared/mapData.js';
+import type { PartyAction, PartyBattleStatus, PartyState } from '../../shared/party.js';
 import {
+  FLAG_ATTACK,
   FLAG_DODGE,
   FLAG_RUN,
   MAX_FLAGS,
   WS_CLOSE_ABUSE,
   WS_CLOSE_REPLACED,
+  type DuelAction,
+  type DuelStatus,
   type PlayerInfo,
   type PlayerSnapshot,
   type ServerMessage,
@@ -805,6 +809,72 @@ describe('other players', () => {
         assert.ok(!text.includes(secret), `${label} was sent to another player: ${text.slice(0, 300)}`);
       }
     }
+  });
+});
+
+describe('party and solo PvP over WebSocket', () => {
+  afterEach(closeAllSockets);
+
+  it('runs a 2v2 battle and a separate 1v1 duel through the normal game connection', async () => {
+    const a = await enter(await withCharacter('arcanist'));
+    const ally = await enter(await withCharacter('duelist'));
+    const b = await enter(await withCharacter('juggernaut'));
+    const other = await enter(await withCharacter('ranger'));
+    const send = (socket: GameSocket, action: PartyAction | DuelAction) => socket.socket.send(JSON.stringify(action));
+    const phase = (socket: GameSocket, wanted: PartyBattleStatus['phase']) =>
+      socket.waitFor(wanted, (message): message is PartyBattleStatus => message.t === 'partyBattle' && message.phase === wanted);
+    const duel = (socket: GameSocket, wanted: DuelStatus['phase']) =>
+      socket.waitFor(wanted, (message): message is DuelStatus => message.t === 'duel' && message.phase === wanted);
+
+    const pair = async (leader: GameSocket, member: GameSocket) => {
+      send(leader, { t: 'party', action: 'create' });
+      send(leader, { t: 'party', action: 'invite', id: member.you });
+      const invitation = await member.waitFor('party invite', (message): message is PartyState =>
+        message.t === 'partyState' && message.invite !== null);
+      assert.equal(invitation.invite?.leader, leader.me.username);
+      send(member, { t: 'party', action: 'inviteReply', id: invitation.invite!.id, accept: true });
+      const joined = await leader.waitFor('two-member roster', (message): message is PartyState =>
+        message.t === 'partyState' && message.party?.members.length === 2);
+      assert.ok(joined.party);
+      assert.deepEqual(joined.party.members.map(({ id }) => id), [leader.you, member.you]);
+      return joined.party.id;
+    };
+    await pair(a, ally);
+    const rivalParty = await pair(b, other);
+    send(a, { t: 'party', action: 'challenge', id: rivalParty });
+    const challenge = await phase(b, 'incoming');
+    assert.equal(challenge.size, 2);
+    send(b, { t: 'party', action: 'battleReply', id: challenge.id, accept: true });
+    assert.equal((await phase(ally, 'countdown')).seconds, 3);
+    await Promise.all([a, ally, b, other].map((socket) => phase(socket, 'active')));
+
+    const castAtB = async (seq: number) => {
+      const start = await a.nextSnapshot('positions and health before casting');
+      const [, x, z] = mustEntry(start.p, a.you, 'caster');
+      const [, tx, tz] = mustEntry(start.p, b.you, 'target');
+      const since = a.mark();
+      a.input(seq, 0, 0, Math.atan2(tx - x, tz - z), FLAG_ATTACK);
+      const hit = await a.snapshot('PvP hit on the opponent', (snapshot) =>
+        snapshot.e?.some((event) => event.k === 'duelHit' && event.v === b.you) ?? false, since);
+      const health = (snapshot: Snapshot, player: GameSocket) => mustEntry(snapshot.p, player.you, 'player health')[12];
+      assert.ok(health(hit, b) < health(start, b));
+      assert.equal(health(hit, ally), health(start, ally));
+      return { start, hit, health };
+    };
+    await castAtB(1);
+    send(a, { t: 'party', action: 'battleCancel', id: challenge.id });
+    await phase(ally, 'lost');
+    await phase(other, 'won');
+
+    await a.snapshot('ready for a solo duel', (snapshot) =>
+      mustEntry(snapshot.p, a.you, 'caster attack timer')[7] === 0 &&
+      mustEntry(snapshot.p, b.you, 'target stagger timer')[14] === 0, a.mark());
+    send(a, { t: 'challenge', player: b.you });
+    const invite = await duel(b, 'incoming');
+    send(b, { t: 'duelReply', id: invite.id, accept: true });
+    await duel(a, 'active');
+    const { start, hit, health } = await castAtB(2);
+    assert.equal(health(hit, other), health(start, other));
   });
 });
 

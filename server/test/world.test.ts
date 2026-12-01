@@ -39,6 +39,7 @@ import { ARENA } from '../../shared/layout.js';
 import { MAP } from '../../shared/mapData.js';
 import { GRACE_DISCOVER_RADIUS, GRACE_SEATS } from '../../shared/graces.js';
 import type { MapCamp, MapChest, MapGrace } from '../../shared/mapTypes.js';
+import { PARTY_COUNTDOWN_SECONDS, PARTY_INVITE_SECONDS, type PartyBattlePhase, type PartyUpdate } from '../../shared/party.js';
 import {
   FLAG_ATTACK,
   FLAG_DODGE,
@@ -393,6 +394,284 @@ describe('player duels', () => {
       const hits = ofKind(staged.tick(TICK_RATE * 2), 'duelHit');
       assert.deepEqual(hits.map(({ v, dmg }) => [v, dmg]), [[b.id, a.damage]]);
     }
+  });
+});
+
+function lastPartyUpdate<K extends PartyUpdate['t']>(staged: Staged, player: WorldPlayer, kind: K) {
+  return staged.sent.findLast((entry) => entry.player === player && entry.message.t === kind)?.message as
+    Extract<PartyUpdate, { t: K }> | undefined;
+}
+
+function invitePlayer(staged: Staged, leader: WorldPlayer, member: WorldPlayer): number {
+  staged.world.handleAction(leader, { t: 'party', action: 'invite', id: member.id });
+  const invite = lastPartyUpdate(staged, member, 'partyState')?.invite;
+  assert.ok(invite);
+  return invite.id;
+}
+
+function formParty(staged: Staged, [leader, ...members]: WorldPlayer[]): number {
+  staged.world.handleAction(leader, { t: 'party', action: 'create' });
+  for (const member of members) {
+    const id = invitePlayer(staged, leader, member);
+    staged.world.handleAction(member, { t: 'party', action: 'inviteReply', id, accept: true });
+  }
+  const roster = lastPartyUpdate(staged, leader, 'partyState')?.party;
+  assert.ok(roster);
+  assert.deepEqual(roster.members.map(({ id }) => id), [leader, ...members].map(({ id }) => id));
+  return roster.id;
+}
+
+function partyPhase(staged: Staged, player: WorldPlayer, phase: PartyBattlePhase) {
+  const status = lastPartyUpdate(staged, player, 'partyBattle');
+  assert.ok(status);
+  assert.equal(status.phase, phase);
+  return status;
+}
+
+function teamChallenge(staged: Staged, a: WorldPlayer, b: WorldPlayer, rival: number): number {
+  staged.world.handleAction(a, { t: 'party', action: 'challenge', id: rival });
+  const invitation = partyPhase(staged, b, 'incoming');
+  assert.equal(partyPhase(staged, a, 'outgoing').id, invitation.id);
+  return invitation.id;
+}
+
+function beginPartyCountdown(staged: Staged, a: WorldPlayer, b: WorldPlayer, rival: number): number {
+  const id = teamChallenge(staged, a, b, rival);
+  staged.world.handleAction(b, { t: 'party', action: 'battleReply', id, accept: true });
+  assert.equal(partyPhase(staged, a, 'countdown').seconds, PARTY_COUNTDOWN_SECONDS);
+  return id;
+}
+
+const PARTY_COUNTDOWN_TICKS = PARTY_COUNTDOWN_SECONDS * TICK_RATE;
+
+describe('player parties', () => {
+  it('validates messages, invitation ownership and leader actions, and enforces a four-player cap', () => {
+    assert.equal(parseAction('{"t":"party","action":"invite","id":-1}'), null);
+    assert.equal(parseAction('{"t":"party","action":"battleReply","id":2,"accept":1}'), null);
+    assert.deepEqual(parseAction('{"t":"party","action":"kick","id":2,"leader":true}'), { t: 'party', action: 'kick', id: 2 });
+    const staged = stage();
+    const { world } = staged;
+    const [leader, member, third, fourth, outsider] = Array.from({ length: 5 }, () => staged.join('duelist'));
+    formParty(staged, [leader]);
+    const invitation = invitePlayer(staged, leader, member);
+    world.handleAction(outsider, { t: 'party', action: 'inviteReply', id: invitation, accept: true });
+    assert.equal(lastPartyUpdate(staged, outsider, 'partyState'), undefined);
+    world.handleAction(member, { t: 'party', action: 'inviteReply', id: invitation, accept: false });
+    assert.equal(lastPartyUpdate(staged, member, 'partyState')?.invite, null);
+    const fresh = invitePlayer(staged, leader, member);
+    world.handleAction(member, { t: 'party', action: 'inviteReply', id: invitation, accept: true });
+    assert.equal(lastPartyUpdate(staged, member, 'partyState')?.party, null);
+    world.handleAction(member, { t: 'party', action: 'inviteReply', id: fresh, accept: true });
+    for (const player of [third, fourth]) {
+      const id = invitePlayer(staged, leader, player);
+      world.handleAction(player, { t: 'party', action: 'inviteReply', id, accept: true });
+    }
+    world.handleAction(leader, { t: 'party', action: 'invite', id: outsider.id });
+    world.handleAction(member, { t: 'party', action: 'kick', id: third.id });
+    assert.ok(staged.sent.some(({ player, message }) => player === leader && message.t === 'refused' && message.reason === 'party_full'));
+    assert.ok(staged.sent.some(({ player, message }) => player === member && message.t === 'refused' && message.reason === 'party_leader_only'));
+    assert.equal(lastPartyUpdate(staged, member, 'partyState')?.party?.members.length, 4);
+    world.handleAction(leader, { t: 'party', action: 'kick', id: fourth.id });
+    assert.equal(lastPartyUpdate(staged, fourth, 'partyState')?.party, null);
+    world.removePlayer(leader);
+    assert.equal(lastPartyUpdate(staged, third, 'partyState')?.party?.leader, member.id);
+    world.handleAction(member, { t: 'party', action: 'disband' });
+    assert.equal(lastPartyUpdate(staged, third, 'partyState')?.party, null);
+  });
+
+  it('expires invitations and revokes unresolved invitations when their leader leaves', () => {
+    const staged = stage();
+    const a = staged.join('duelist');
+    const b = staged.join('duelist');
+    formParty(staged, [a]);
+    const first = invitePlayer(staged, a, b);
+    staged.tick(PARTY_INVITE_SECONDS * TICK_RATE);
+    assert.equal(lastPartyUpdate(staged, b, 'partyState')?.invite, null);
+    assert.notEqual(invitePlayer(staged, a, b), first);
+    staged.world.handleAction(a, { t: 'party', action: 'leave' });
+    assert.equal(lastPartyUpdate(staged, b, 'partyState')?.invite, null);
+  });
+
+  it('opens equal 2v2, 3v3, and 4v4 fights with a server countdown and leader-only responses', () => {
+    for (const size of [2, 3, 4]) {
+      const staged = stage();
+      const first = Array.from({ length: size }, () => staged.join('duelist'));
+      const second = Array.from({ length: size }, () => staged.join('ranger'));
+      formParty(staged, first);
+      const rival = formParty(staged, second);
+      const id = teamChallenge(staged, first[0], second[0], rival);
+      staged.world.handleAction(second[1], { t: 'party', action: 'battleReply', id, accept: true });
+      partyPhase(staged, second[1], 'incoming');
+      staged.world.handleAction(second[0], { t: 'party', action: 'battleReply', id, accept: true });
+      assert.equal(partyPhase(staged, first[0], 'countdown').seconds, 3);
+      staged.tick(PARTY_COUNTDOWN_TICKS - 1);
+      assert.equal(partyPhase(staged, first[0], 'countdown').seconds, 1);
+      staged.tick();
+      for (const player of [...first, ...second]) assert.equal(partyPhase(staged, player, 'active').size, size);
+    }
+    const staged = stage();
+    const first = [staged.join('duelist'), staged.join('ranger')];
+    const second = Array.from({ length: 3 }, () => staged.join('duelist'));
+    formParty(staged, first);
+    const rival = formParty(staged, second);
+    staged.world.handleAction(first[0], { t: 'party', action: 'challenge', id: rival });
+    assert.equal(lastPartyUpdate(staged, second[0], 'partyBattle'), undefined);
+  });
+
+  it('isolates live party damage from friendly fire, bystanders, and a concurrent solo duel', () => {
+    const staged = stage();
+    const { world } = staged;
+    const [a, ally, b, rival, solo, soloPeer, outsider] = [
+      staged.join('juggernaut'), staged.join('duelist'), staged.join('juggernaut'), staged.join('juggernaut'),
+      staged.join('duelist'), staged.join('juggernaut'), staged.join('duelist'),
+    ];
+    formParty(staged, [a, ally]);
+    const rivalParty = formParty(staged, [b, rival]);
+    world.handleAction(a, { t: 'challenge', player: ally.id });
+    assert.equal(staged.sent.some(({ message }) => message.t === 'duel'), false);
+    const soloId = challenge(staged, b, solo);
+    world.handleAction(solo, { t: 'duelReply', id: soloId, accept: true });
+    world.handleAction(a, { t: 'party', action: 'challenge', id: rivalParty });
+    assert.equal(lastPartyUpdate(staged, b, 'partyBattle'), undefined);
+    world.handleAction(b, { t: 'duelCancel', id: soloId });
+    const separate = challenge(staged, solo, soloPeer);
+    world.handleAction(soloPeer, { t: 'duelReply', id: separate, accept: true });
+    beginPartyCountdown(staged, a, b, rivalParty);
+    world.handleAction(outsider, { t: 'challenge', player: ally.id });
+    world.handleAction(a, { t: 'travel', grace: 1 });
+    assert.ok(staged.sent.some(({ player, message }) =>
+      player === a && message.t === 'refused' && message.reason === 'party_battle_in_progress'));
+    staged.tick(PARTY_COUNTDOWN_TICKS);
+    partyPhase(staged, b, 'active');
+    assert.equal(staged.sent.some(({ player, message }) => player === outsider && message.t === 'duel'), false);
+    for (const [player, x, z] of [
+      [ally, 0, 2], [b, -1, 3], [rival, 1, 3], [solo, 0, 1], [soloPeer, 0, 2], [outsider, 0, 2],
+    ] as const) staged.moveTo(player, x, z);
+    world.queueInput(a, input({ heavy: true }));
+    const hits = ofKind(staged.tick(TICK_RATE * 3), 'duelHit');
+    assert.deepEqual(new Set(hits.map(({ v }) => v)), new Set([b.id, rival.id]));
+    for (const player of [ally, outsider, solo, soloPeer]) assert.equal(player.state.health, player.derived.maxHealth);
+
+    const soloHits = ofKind(swingUntilHit(staged, solo).events, 'duelHit');
+    assert.deepEqual(soloHits.map(({ v }) => v), [soloPeer.id]);
+    assert.equal(ofKind(swingUntilHit(staged, outsider, Math.PI).events, 'duelHit').length, 0);
+  });
+
+  it('allows movement during the countdown but denies old windups and projectiles PvP damage', () => {
+    for (const classId of ['duelist', 'ranger'] as const) {
+      const staged = stage();
+      const [a, ally, b, rival] = [staged.join(classId), staged.join('duelist'), staged.join('juggernaut'), staged.join('juggernaut')];
+      formParty(staged, [a, ally]);
+      const rivalParty = formParty(staged, [b, rival]);
+      staged.moveTo(b, 0, classId === 'ranger' ? 18 : 2);
+      staged.moveTo(rival, -12, 4);
+      staged.moveTo(ally, 8, 0);
+      beginPartyCountdown(staged, a, b, rivalParty);
+      const start = ally.state.x;
+      staged.world.queueInput(ally, input({ mx: 1 }));
+      staged.tick();
+      assert.ok(ally.state.x > start);
+      if (classId === 'ranger') {
+        staged.tick(PARTY_COUNTDOWN_TICKS - stepsToHit(classId, 0) - 3);
+        assert.equal(ofKind(swingUntilHit(staged, a).events, 'shot').length, 1);
+        partyPhase(staged, a, 'countdown');
+      } else {
+        staged.tick(PARTY_COUNTDOWN_TICKS - 3);
+        assert.equal(ofKind(swingUntilHit(staged, a).events, 'duelHit').length, 0);
+      }
+      assert.equal(ofKind(staged.tick(TICK_RATE * 2), 'duelHit').length, 0);
+      assert.equal(b.state.health, b.derived.maxHealth);
+      partyPhase(staged, a, 'active');
+      const currentHits = ofKind([...swingUntilHit(staged, a).events, ...staged.tick(TICK_RATE)], 'duelHit');
+      assert.deepEqual(currentHits.map(({ v }) => v), [b.id]);
+    }
+  });
+
+  it('applies movement, roll invulnerability and several fighters’ attacks during one battle', () => {
+    const staged = stage();
+    const { world } = staged;
+    const rolling = staged.join('duelist');
+    const rival = staged.join('duelist');
+    const a = staged.join('duelist');
+    const ally = staged.join('duelist');
+    formParty(staged, [a, ally]);
+    const rivalParty = formParty(staged, [rolling, rival]);
+    staged.moveTo(rolling, 0, 2);
+    staged.moveTo(ally, 8, 0);
+    staged.moveTo(rival, 8, 2);
+    beginPartyCountdown(staged, a, rolling, rivalParty);
+    staged.tick(PARTY_COUNTDOWN_TICKS);
+
+    const hitStep = stepsToHit('duelist', 0);
+    for (let step = 1; step <= hitStep; step += 1) {
+      world.queueInput(rolling, input({ dodge: step === hitStep, yaw: Math.PI, mx: step === 1 ? 0.2 : 0 }));
+      world.queueInput(a, input({ attack: step === 1 }));
+      world.queueInput(ally, input({ attack: step === 1 }));
+      world.queueInput(rival, input({ attack: step === 1, yaw: Math.PI }));
+      staged.tick();
+    }
+    assert.ok(isInvulnerable(rolling.state, rolling.derived));
+    assert.equal(rolling.state.health, rolling.derived.maxHealth);
+    assert.equal(a.state.health, a.derived.maxHealth);
+    // The side that resolves its swing first can stagger and interrupt the other one.
+    assert.ok(rival.state.health < rival.derived.maxHealth || ally.state.health < ally.derived.maxHealth);
+  });
+
+  it('keeps defeated players out after respawn and ends only when their last teammate falls', () => {
+    const staged = stage();
+    const [a, ally, b, rival] = [staged.join('duelist'), staged.join('duelist'), staged.join('duelist'), staged.join('juggernaut')];
+    formParty(staged, [a, ally]);
+    const rivalParty = formParty(staged, [b, rival]);
+    staged.moveTo(b, 0, 2);
+    staged.moveTo(rival, 0, 8);
+    beginPartyCountdown(staged, a, b, rivalParty);
+    staged.tick(PARTY_COUNTDOWN_TICKS);
+    b.state.health = 1;
+    assert.deepEqual(ofKind(swingUntilHit(staged, a).events, 'duelHit').map(({ v }) => v), [b.id]);
+    assert.deepEqual(partyPhase(staged, b, 'eliminated').eliminated, [b.id]);
+    assert.deepEqual(partyPhase(staged, rival, 'active').eliminated, [b.id]);
+    partyPhase(staged, a, 'active');
+
+    staged.tick(Math.ceil((RESPAWN_SECONDS + 1) * TICK_RATE));
+    assert.equal(b.state.deadTime, 0);
+    staged.moveTo(b, 0, 2);
+    assert.equal(ofKind(swingUntilHit(staged, b, Math.PI).events, 'duelHit').length, 0);
+    staged.moveTo(rival, 0, 2.5);
+    rival.state.health = 1;
+    assert.deepEqual(ofKind(swingUntilHit(staged, a).events, 'duelHit').map(({ v }) => v), [rival.id]);
+    partyPhase(staged, ally, 'won');
+    partyPhase(staged, b, 'lost');
+    partyPhase(staged, rival, 'lost');
+  });
+
+  it('handles decline, expiry, countdown cancellation, disconnects, and active forfeits', () => {
+    const staged = stage();
+    const { world } = staged;
+    const [a, ally, b, rival] = Array.from({ length: 4 }, () => staged.join('duelist'));
+    formParty(staged, [a, ally]);
+    const rivalParty = formParty(staged, [b, rival]);
+    const declined = teamChallenge(staged, a, b, rivalParty);
+    world.handleAction(b, { t: 'party', action: 'battleReply', id: declined, accept: false });
+    partyPhase(staged, a, 'declined');
+    teamChallenge(staged, a, b, rivalParty);
+    staged.tick(PARTY_INVITE_SECONDS * TICK_RATE);
+    partyPhase(staged, a, 'expired');
+    const cancelled = beginPartyCountdown(staged, a, b, rivalParty);
+    world.handleAction(a, { t: 'party', action: 'battleCancel', id: cancelled });
+    staged.tick(PARTY_COUNTDOWN_TICKS);
+    partyPhase(staged, rival, 'cancelled');
+    const battle = beginPartyCountdown(staged, a, b, rivalParty);
+    staged.tick(PARTY_COUNTDOWN_TICKS);
+    world.removePlayer(b);
+    assert.equal(lastPartyUpdate(staged, rival, 'partyState')?.party?.leader, rival.id);
+    assert.deepEqual(partyPhase(staged, rival, 'active').eliminated, [b.id]);
+    const reconnect = staged.join('duelist');
+    reconnect.userId = b.userId;
+    world.handleAction(reconnect, { t: 'challenge', player: rival.id });
+    assert.equal(staged.sent.some(({ player, message }) => player === reconnect && message.t === 'duel'), false);
+    world.handleAction(rival, { t: 'party', action: 'battleCancel', id: battle });
+    partyPhase(staged, rival, 'lost');
+    partyPhase(staged, ally, 'won');
   });
 });
 

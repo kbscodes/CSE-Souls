@@ -72,6 +72,7 @@ import {
 } from '../../../shared/graces.js';
 import { BOSS_GRACE_FALLBACK_ID, FOG_GATE } from '../../../shared/layout.js';
 import { MAP } from '../../../shared/mapData.js';
+import type { PartyAction } from '../../../shared/party.js';
 import type { MapCamp, MapChest, MapGrace } from '../../../shared/mapTypes.js';
 import {
   FLAG_ATTACK,
@@ -109,6 +110,7 @@ import {
   type SimState,
 } from '../../../shared/sim.js';
 import { BossArena } from './arena.js';
+import { parsePartyAction, PartySystem, type PartyBattle } from './parties.js';
 import { Creature, CreatureField, Mode, type CreatureTarget } from './creatures.js';
 
 export const MAX_QUEUED_INPUTS = 30;
@@ -216,7 +218,7 @@ export function parseInput(raw: unknown): ServerInput | null {
 }
 
 /** Something a player asked for that isn't movement. Everything is checked again when it's carried out. */
-export type PlayerAction = DuelAction | { t: 'upgrade'; stat: StatKey } | { t: 'travel'; grace: number } | { t: 'stand' } | { t: 'aim'; c: number };
+export type PlayerAction = PartyAction | DuelAction | { t: 'upgrade'; stat: StatKey } | { t: 'travel'; grace: number } | { t: 'stand' } | { t: 'aim'; c: number };
 
 /** Null for anything that isn't exactly one of these. Only the fixed fields are read. */
 export function parseAction(raw: unknown): PlayerAction | null {
@@ -228,7 +230,9 @@ export function parseAction(raw: unknown): PlayerAction | null {
     return null;
   }
   if (typeof message !== 'object' || message === null || Array.isArray(message)) return null;
-  const { t, stat, grace, c, player, id, accept } = message as Record<string, unknown>;
+  const fields = message as Record<string, unknown>;
+  const { t, stat, grace, c, player, id, accept } = fields;
+  if (t === 'party') return parsePartyAction(fields);
   if (t === 'challenge') return typeof player === 'number' && Number.isSafeInteger(player) && player > 0 ? { t, player } : null;
   if ((t === 'duelReply' || t === 'duelCancel') && typeof id === 'number' && Number.isSafeInteger(id) && id > 0) {
     if (t === 'duelCancel') return { t, id };
@@ -261,6 +265,8 @@ export interface PlayerSetup {
 export interface WorldPlayer extends CreatureTarget {
   /** The creature the browser says it's locked on to, or 0. Checked again at every cast. */
   aimCreature: number;
+  /** The party battle at attack windup, so countdown swings cannot land as PvP hits. */
+  partyAttackId?: number;
   userId: string;
   slot: number;
   info: PlayerInfo;
@@ -373,11 +379,14 @@ interface Duel {
   active: boolean;
 }
 
+type PvpBattle = Duel | PartyBattle;
+
 const DUEL_CHALLENGE_SECONDS = 30;
+const NO_PVP_TARGETS: readonly WorldPlayer[] = [];
 
 interface Projectile {
-  duel?: Duel;
-  cutOpponent?: boolean;
+  battle?: PvpBattle;
+  cutPlayers?: Set<WorldPlayer>;
   id: number;
   owner: WorldPlayer;
   x: number;
@@ -404,7 +413,7 @@ interface Projectile {
 }
 
 interface Meteor {
-  duel?: Duel;
+  battle?: PvpBattle;
   id: number;
   owner: WorldPlayer;
   x: number;
@@ -473,6 +482,7 @@ export class World {
   private nextPlayerId = 1;
   private nextDuelId = 1;
   private duels = new Map<WorldPlayer, Duel>();
+  private readonly parties: PartySystem;
   private nextProjectileId = 1;
   private events: QueuedEvent[] = [];
   private eventCount = 0;
@@ -522,6 +532,16 @@ export class World {
       this.random,
     );
     this.arena = new BossArena(this.players, this.field);
+    this.parties = new PartySystem({
+      findPlayer: (id) => this.players.find((player) => player.id === id),
+      send: (player, update) => this.hooks.send(player, update),
+      refuse: (player, reason) => this.refuse(player, reason),
+      canFight: (player) => this.pvpEligible(player) && !this.duels.has(player),
+      canJoin: (player, members) => {
+        const duel = this.duels.get(player);
+        return !duel || !members.includes(this.duelPeer(duel, player));
+      },
+    });
     this.bossGrace = config.graces.find(isBossGrace) ?? null;
   }
 
@@ -586,6 +606,7 @@ export class World {
     player.gone = true;
     const duel = this.duels.get(player);
     if (duel) this.endDuel(duel, 'disconnected');
+    this.parties.disconnect(player);
     const index = this.players.indexOf(player);
     if (index >= 0) this.players.splice(index, 1);
   }
@@ -600,6 +621,7 @@ export class World {
   tick(): void {
     this.time += TICK_DT;
     this.tickNumber += 1;
+    this.parties.tick(this.tickNumber);
     for (const player of this.players) {
       const duel = this.duels.get(player);
       if (duel && !duel.active && this.time >= duel.expires) this.endDuel(duel, 'expired');
@@ -676,11 +698,13 @@ export class World {
     // starts, criticalTime makes stepPlayer ignore the press, so no heavy begins under it.
     if (input.attack || input.heavy) this.tryStartCritical(player);
     const attackBefore = state.attackTime;
+    const attackCountBefore = state.attackCount;
     const heavyBefore = state.heavy;
     const potionsBefore = state.potions;
     const criticalBefore = state.criticalTime;
     // stepPlayer ignores input during a critical and applies its travel when it ends.
     stepPlayer(state, input, derived);
+    if (state.attackCount !== attackCountBefore) player.partyAttackId = this.parties.combatFor(player)?.id;
     if (state.potions < potionsBefore) {
       this.emit({ k: 'drink', v: player.id }, state.x, state.z, player.id);
     }
@@ -709,6 +733,13 @@ export class World {
     const { state } = player;
     if (player.gone || state.deadTime > 0 || state.resting > 0 || this.isBusy(player)) return false;
     if (!this.arena.bossAlive || !canEnterFog(state.x, state.z)) return false;
+    if (this.parties.committed(player)) {
+      if (this.time >= player.sealedNoticeAt) {
+        player.sealedNoticeAt = this.time + SEALED_NOTICE_SECONDS;
+        this.refuse(player, 'party_battle_in_progress');
+      }
+      return true;
+    }
     const spot = fogWalkStart(state.x, state.z, this.gateSpot);
     state.x = spot.x;
     state.z = spot.z;
@@ -819,6 +850,7 @@ export class World {
     player.critTarget = null;
     const duel = this.duels.get(player);
     if (duel) this.endDuel(duel, 'cancelled', duel.active ? player : undefined);
+    this.parties.defeat(player);
     this.hooks.credit(player, { deaths: 1 });
     this.emit({ k: 'death', v: player.id }, state.x, state.z, player.id);
   }
@@ -984,11 +1016,15 @@ export class World {
         swung?.add(creature);
         hits += 1;
       }
-      const target = this.duelTarget(player, this.activeDuel(player));
-      const cutOpponent = target !== undefined &&
-        inMeleeArc(target.state.x - state.x, target.state.z - state.z, state.yaw, melee, PLAYER_RADIUS) &&
-        this.hitOpponent(target, player.damage, state.x, state.z);
-      if (hits === 0 && !cutOpponent) {
+      let playerHits = 0;
+      let cutPlayers: Set<WorldPlayer> | undefined;
+      for (const target of this.pvpTargets(player, this.attackBattle(player))) {
+        if (!inMeleeArc(target.state.x - state.x, target.state.z - state.z, state.yaw, melee, PLAYER_RADIUS) ||
+          !this.hitOpponent(target, player.damage, state.x, state.z)) continue;
+        if (weapon.crescent) (cutPlayers ??= new Set()).add(target);
+        if (++playerHits >= melee.maxTargets) break;
+      }
+      if (hits === 0 && playerHits === 0) {
         this.emit(
           { k: 'swing', by: player.id, x: round2(state.x), z: round2(state.z), yaw: round2(state.yaw), style: player.styleIndex },
           state.x,
@@ -996,7 +1032,7 @@ export class World {
           player.id,
         );
       }
-      if (weapon.crescent) this.launchCrescent(player, weapon.crescent, swung, cutOpponent);
+      if (weapon.crescent) this.launchCrescent(player, weapon.crescent, swung, cutPlayers);
     } else if (weapon.meteor) {
       this.castMeteor(player, weapon.meteor);
     } else if (weapon.projectile) {
@@ -1013,7 +1049,7 @@ export class World {
     this.projectiles.push({
       id,
       owner: player,
-      duel: this.activeDuel(player),
+      battle: this.attackBattle(player),
       x: state.x,
       z: state.z,
       dirX: Math.sin(state.yaw),
@@ -1050,13 +1086,13 @@ export class World {
     );
   }
 
-  private launchCrescent(player: WorldPlayer, shape: CrescentShape, swung: Set<Creature> | null, cutOpponent: boolean): void {
+  private launchCrescent(player: WorldPlayer, shape: CrescentShape, swung: Set<Creature> | null, cutPlayers: Set<WorldPlayer> | undefined): void {
     const { state } = player;
     const id = this.nextProjectileId++;
     this.projectiles.push({
       id,
       owner: player,
-      duel: this.activeDuel(player),
+      battle: this.attackBattle(player),
       x: state.x,
       z: state.z,
       dirX: Math.sin(state.yaw),
@@ -1070,7 +1106,7 @@ export class World {
       turnPerTick: 0,
       crescent: shape,
       cut: swung ?? new Set<Creature>(),
-      cutOpponent,
+      cutPlayers,
       hits: 0,
       heavy: -1,
       full: false,
@@ -1167,8 +1203,8 @@ export class World {
     const centreX = spot.x;
     const centreZ = spot.z;
     const radius = charged(heavy.radius, heavy.chargedRadius, share);
-    this.hitOpponentInArea(this.duelTarget(player, this.activeDuel(player)), damage, centreX, centreZ, radius);
     const max = chargedCount(heavy.maxTargets, heavy.chargedMaxTargets, share);
+    this.hitPvpArea(player, this.attackBattle(player), damage, centreX, centreZ, radius, max);
     const targets = this.scratch;
     const distances = this.scratchDistance;
     targets.length = 0;
@@ -1212,7 +1248,7 @@ export class World {
     this.projectiles.push({
       id,
       owner: player,
-      duel: this.activeDuel(player),
+      battle: this.attackBattle(player),
       x: state.x,
       z: state.z,
       dirX: Math.sin(state.yaw),
@@ -1281,11 +1317,11 @@ export class World {
     const dirX = Math.sin(state.yaw);
     const dirZ = Math.cos(state.yaw);
     const halfWidth = charged(heavy.width, heavy.chargedWidth, share) / 2;
-    const opponent = this.duelTarget(player, this.activeDuel(player));
-    if (opponent) {
-      this.hitOpponentInBand(opponent, damage, state.x, state.z, dirX, dirZ, clear, halfWidth);
-    }
     const max = chargedCount(heavy.maxTargets, heavy.chargedMaxTargets, share);
+    let playerHits = 0;
+    for (const opponent of this.pvpTargets(player, this.attackBattle(player))) {
+      if (this.hitOpponentInBand(opponent, damage, state.x, state.z, dirX, dirZ, clear, halfWidth) && ++playerHits >= max) break;
+    }
     const targets = this.scratch;
     const distances = this.scratchDistance;
     targets.length = 0;
@@ -1355,7 +1391,7 @@ export class World {
       this.projectiles.push({
         id,
         owner: player,
-        duel: this.activeDuel(player),
+        battle: this.attackBattle(player),
         x: state.x,
         z: state.z,
         dirX: Math.sin(yaw),
@@ -1396,10 +1432,10 @@ export class World {
   private castMeteor(player: WorldPlayer, shape: MeteorShape): void {
     const { state } = player;
     // It comes from above, so a tree between you and the target doesn't stop you aiming at it.
-    const opponent = this.duelTarget(player, this.activeDuel(player));
-    const target = opponent && inMeleeArc(opponent.state.x - state.x, opponent.state.z - state.z, state.yaw,
-      { reach: shape.castRange, arcDegrees: shape.coneDegrees, maxTargets: 1 }, PLAYER_RADIUS)
-      ? opponent.state : this.aimTarget(player, shape.coneDegrees, shape.castRange, false);
+    const cone = { reach: shape.castRange, arcDegrees: shape.coneDegrees, maxTargets: 1 };
+    const opponent = this.pvpTargets(player, this.attackBattle(player)).find(({ state: target }) =>
+      inMeleeArc(target.x - state.x, target.z - state.z, state.yaw, cone, PLAYER_RADIUS));
+    const target = opponent?.state ?? this.aimTarget(player, shape.coneDegrees, shape.castRange, false);
     const spot = target
       ? { x: target.x, z: target.z }
       : { x: state.x + Math.sin(state.yaw) * shape.aheadDistance, z: state.z + Math.cos(state.yaw) * shape.aheadDistance };
@@ -1408,7 +1444,7 @@ export class World {
     this.meteors.push({
       id,
       owner: player,
-      duel: this.activeDuel(player),
+      battle: this.attackBattle(player),
       x: spot.x,
       z: spot.z,
       landsAtTick: this.tickNumber + Math.max(1, Math.round(shape.delaySeconds / TICK_DT)),
@@ -1492,7 +1528,7 @@ export class World {
       meteor.z,
       owner.id,
     );
-    this.hitOpponentInArea(this.duelTarget(owner, meteor.duel), meteor.damage, meteor.x, meteor.z, shape.radius);
+    this.hitPvpArea(owner, meteor.battle, meteor.damage, meteor.x, meteor.z, shape.radius, shape.maxTargets);
     const targets = this.scratch;
     const distances = this.scratchDistance;
     targets.length = 0;
@@ -1558,9 +1594,9 @@ export class World {
         reach = along;
       }
     }
-    const opponent = this.duelTarget(shot.owner, shot.duel);
-    let duelStrike: WorldPlayer | undefined;
-    if (opponent && !isInvulnerable(opponent.state, opponent.derived)) {
+    let pvpStrike: WorldPlayer | undefined;
+    for (const opponent of this.pvpTargets(shot.owner, shot.battle)) {
+      if (isInvulnerable(opponent.state, opponent.derived)) continue;
       const toX = opponent.state.x - shot.x;
       const toZ = opponent.state.z - shot.z;
       const along = Math.max(0, Math.min(travel, toX * shot.dirX + toZ * shot.dirZ));
@@ -1569,10 +1605,10 @@ export class World {
       const limit = PLAYER_RADIUS + PROJECTILE_RADIUS;
       const x = shot.x + shot.dirX * along;
       const z = shot.z + shot.dirZ * along;
-      if ((!struck || along <= reach) && offX * offX + offZ * offZ <= limit * limit &&
+      if (along <= reach && offX * offX + offZ * offZ <= limit * limit &&
         !segmentBlocked(x, z, opponent.state.x, opponent.state.z) &&
         this.crossesMist(x, z, opponent.state.x, opponent.state.z) < 0) {
-        duelStrike = opponent;
+        pvpStrike = opponent;
         struck = null;
         reach = along;
       }
@@ -1595,8 +1631,8 @@ export class World {
     shot.x = endX;
     shot.z = endZ;
     shot.remaining -= reach;
-    if (struck || duelStrike) {
-      this.finishShot(shot, struck, true, duelStrike);
+    if (struck || pvpStrike) {
+      this.finishShot(shot, struck, true, pvpStrike);
       return true;
     }
     if (shot.remaining <= 1e-6) {
@@ -1651,9 +1687,12 @@ export class World {
       this.hitCreature(creature, shot.owner, shot.damage, shot.stagger, shot.styleIndex, shot.heavy, shot.full);
     }
 
-    const opponent = shot.cutOpponent ? undefined : this.duelTarget(shot.owner, shot.duel);
-    if (opponent) {
-      shot.cutOpponent = this.hitOpponentInBand(opponent, shot.damage, startX, startZ, shot.dirX, shot.dirZ, reach, shape.width / 2);
+    for (const opponent of this.pvpTargets(shot.owner, shot.battle)) {
+      if ((shot.cutPlayers?.size ?? 0) >= shape.maxTargets) break;
+      if (shot.cutPlayers?.has(opponent)) continue;
+      if (this.hitOpponentInBand(opponent, shot.damage, startX, startZ, shot.dirX, shot.dirZ, reach, shape.width / 2)) {
+        (shot.cutPlayers ??= new Set()).add(opponent);
+      }
     }
     if (blocked || shot.hits >= shape.maxTargets) {
       this.finishShot(shot, null, true);
@@ -1684,11 +1723,11 @@ export class World {
     }
   }
 
-  private finishShot(shot: Projectile, struck: Creature | null, hit: boolean, duelStrike?: WorldPlayer): void {
+  private finishShot(shot: Projectile, struck: Creature | null, hit: boolean, pvpStrike?: WorldPlayer): void {
     const { owner, shape } = shot;
-    if (duelStrike) this.hitOpponent(duelStrike, shot.damage, shot.x, shot.z);
-    else if (hit && shape.splash > 0) {
-      this.hitOpponentInArea(this.duelTarget(owner, shot.duel), shot.damage, shot.x, shot.z, shape.splash);
+    if (pvpStrike) this.hitOpponent(pvpStrike, shot.damage, shot.x, shot.z);
+    if (hit && shape.splash > 0) {
+      this.hitPvpArea(owner, shot.battle, shot.damage, shot.x, shot.z, shape.splash, shape.maxTargets, pvpStrike);
     }
     let hits = 0;
     if (struck) {
@@ -2050,14 +2089,15 @@ export class World {
     }
   }
 
-  private duelEligible(player: WorldPlayer): boolean {
+  private pvpEligible(player: WorldPlayer): boolean {
     const { state } = player;
     return !player.gone && state.deadTime <= 0 && state.health > 0 && state.resting === 0 &&
       state.fogTime <= 0 && !this.arena.isFighter(player);
   }
 
   private canChallenge(a: WorldPlayer, b: WorldPlayer): boolean {
-    return a !== b && this.duelEligible(a) && this.duelEligible(b);
+    return a !== b && !this.parties.sameParty(a, b) && !this.parties.busy(a) && !this.parties.busy(b) &&
+      this.pvpEligible(a) && this.pvpEligible(b);
   }
 
   private handleDuelAction(player: WorldPlayer, action: DuelAction): void {
@@ -2101,11 +2141,25 @@ export class World {
     return duel?.active ? duel : undefined;
   }
 
-  private duelTarget(owner: WorldPlayer, duel: Duel | undefined): WorldPlayer | undefined {
-    if (!duel || this.activeDuel(owner) !== duel || !this.duelEligible(owner)) return;
-    const target = this.duelPeer(duel, owner);
-    if (this.activeDuel(target) === duel && this.duelEligible(target) &&
-      this.crossesMist(owner.state.x, owner.state.z, target.state.x, target.state.z) < 0) return target;
+  private attackBattle(player: WorldPlayer): PvpBattle | undefined {
+    const duel = this.activeDuel(player);
+    if (duel || player.partyAttackId === undefined) return duel;
+    const battle = this.parties.combatFor(player);
+    return battle?.id === player.partyAttackId ? battle : undefined;
+  }
+
+  /** Use the battle from windup or launch, and only hit living opponents still in that same battle. */
+  private pvpTargets(owner: WorldPlayer, battle: PvpBattle | undefined): readonly WorldPlayer[] {
+    if (!battle || !this.pvpEligible(owner)) return NO_PVP_TARGETS;
+    const partyBattle = 'teams' in battle;
+    const targets = partyBattle ? this.parties.opponents(owner, battle)
+      : this.activeDuel(owner) === battle ? [this.duelPeer(battle, owner)] : NO_PVP_TARGETS;
+    if (!targets.length) return NO_PVP_TARGETS;
+    return targets.filter((target) => {
+      const current = partyBattle ? this.parties.combatFor(target) : this.activeDuel(target);
+      return current === battle && !this.parties.sameParty(owner, target) && this.pvpEligible(target) &&
+        this.crossesMist(owner.state.x, owner.state.z, target.state.x, target.state.z) < 0;
+    });
   }
 
   private hitOpponent(
@@ -2131,11 +2185,15 @@ export class World {
     return this.hitOpponent(target, damage, x + nearest * dirX, z + nearest * dirZ);
   }
 
-  private hitOpponentInArea(
-    target: WorldPlayer | undefined, damage: number, x: number, z: number, radius: number,
+  private hitPvpArea(
+    owner: WorldPlayer, battle: PvpBattle | undefined, damage: number, x: number, z: number, radius: number,
+    max: number, alreadyHit?: WorldPlayer,
   ): void {
-    if (target && Math.hypot(target.state.x - x, target.state.z - z) <= radius + PLAYER_RADIUS) {
-      this.hitOpponent(target, damage, x, z);
+    let hits = alreadyHit ? 1 : 0;
+    for (const target of this.pvpTargets(owner, battle)) {
+      if (hits >= max) break;
+      if (target === alreadyHit || Math.hypot(target.state.x - x, target.state.z - z) > radius + PLAYER_RADIUS) continue;
+      if (this.hitOpponent(target, damage, x, z)) hits += 1;
     }
   }
 
@@ -2147,6 +2205,10 @@ export class World {
    */
   handleAction(player: WorldPlayer, action: PlayerAction): void {
     if (!this.takeActionToken(player, action.t === 'aim' ? AIM_ACTION_COST : 1)) return;
+    if (action.t === 'party') {
+      this.parties.handle(player, action);
+      return;
+    }
     if (action.t === 'challenge' || action.t === 'duelReply' || action.t === 'duelCancel') {
       this.handleDuelAction(player, action);
       return;
@@ -2212,6 +2274,10 @@ export class World {
     if (!grace) return;
     if (this.activeDuel(player)) {
       this.refuse(player, 'duel_in_progress');
+      return;
+    }
+    if (this.parties.committed(player)) {
+      this.refuse(player, 'party_battle_in_progress');
       return;
     }
     // Sitting down writes a save, so rest, stand, rest can't be repeated faster than this.
@@ -2371,6 +2437,10 @@ export class World {
     const { state } = player;
     if (this.activeDuel(player)) {
       this.refuse(player, 'duel_in_progress');
+      return;
+    }
+    if (this.parties.committed(player)) {
+      this.refuse(player, 'party_battle_in_progress');
       return;
     }
     if (this.arena.isFighter(player)) {

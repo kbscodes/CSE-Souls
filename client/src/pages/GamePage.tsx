@@ -5,6 +5,7 @@ import { GameClient, type BossHud, type HudState, type TitleCard } from '../game
 import { BOSS_NAME } from '../../../shared/boss';
 import { findGrace, TRAVEL_BLOCK_TEXT, TRAVEL_COOLDOWN_SECONDS } from '../../../shared/graces';
 import { MAP } from '../../../shared/mapData';
+import type { PartyAction, PartyBattleStatus, PartyListing, PartyState } from '../../../shared/party';
 import type { DuelAction, DuelStatus } from '../../../shared/protocol';
 import type { ConnectionStatus } from '../game/net';
 import { BinaryDust } from '../components/BinaryDust';
@@ -12,6 +13,7 @@ import { controlsFor } from '../components/Hud';
 import { GpuNotice } from '../components/GpuNotice';
 import { GraceMenu } from '../components/GraceMenu';
 import { Icon } from '../components/Icon';
+import { PartyHud, PartyMenu, partyBattleOpen } from '../components/PartyPanel';
 import { ActionGlyph, PadGlyph, useInputDevice } from '../components/InputGlyph';
 import { SettingsPanel } from '../components/SettingsPanel';
 import { WorldMap, WorldMapLegend } from '../components/WorldMap';
@@ -245,6 +247,13 @@ export function GamePage() {
   const [locked, setLocked] = useState(false);
   const [hud, setHud] = useState<HudState | null>(null);
   const [duel, setDuel] = useState<DuelStatus | null>(null);
+  const [party, setParty] = useState<PartyState | null>(null);
+  const [partyDirectory, setPartyDirectory] = useState<PartyListing[]>([]);
+  const [partyBattle, setPartyBattle] = useState<PartyBattleStatus | null>(null);
+  const partyBusy = partyBattleOpen(partyBattle);
+  const soloBusy = duel?.phase === 'active' || duel?.phase === 'incoming' || duel?.phase === 'outgoing';
+  const duelOptions = hud?.opponents.filter(({ id }) => !party?.party?.members.some((member) => member.id === id)) ?? [];
+  const sendParty = (action: PartyAction) => clientRef.current?.partyAction(action);
   const [opponentId, setOpponentId] = useState(0);
   const sendDuel = (action: DuelAction) => clientRef.current?.duel(action);
   const [dust, setDust] = useState(0);
@@ -357,6 +366,9 @@ export function GamePage() {
         // Whatever these were showing is gone, and a reconnect starts standing in a new world state.
         if (next !== 'open') {
           setDuel(null);
+          setParty(null);
+          setPartyDirectory([]);
+          setPartyBattle(null);
           setOpponentId(0);
           showGrace(0);
           showMap(false);
@@ -367,6 +379,11 @@ export function GamePage() {
       },
       onHud: setHud,
       onDuel: setDuel,
+      onParty: (update) => {
+        if (update.t === 'partyState') setParty(update);
+        else if (update.t === 'partyDirectory') setPartyDirectory(update.parties);
+        else setPartyBattle(update);
+      },
       onPointerLock: (next) => {
         lockedRef.current = next;
         setLocked(next);
@@ -468,6 +485,7 @@ export function GamePage() {
   /** Why the map can't travel to this grace right now, in plain words, or null when it can. */
   const travelProblem = (grace: number): string | null => {
     if (graceId > 0 && grace === graceId) return 'You are here.';
+    if (partyBattle?.phase === 'countdown' || partyBattle?.phase === 'active') return 'Finish the party battle before travelling.';
     if (hud?.travelBlock) return TRAVEL_BLOCK_TEXT[hud.travelBlock];
     if (performance.now() - travelAt.current < TRAVEL_COOLDOWN_SECONDS * 1000) return 'Wait a moment and try again.';
     return null;
@@ -514,6 +532,7 @@ export function GamePage() {
       <div ref={plateRef} className="game__plates" />
 
       <div className="game__hud">
+        <PartyHud state={party} battle={partyBattle} vitals={hud?.partyVitals ?? []} showActivity={!pauseShown} />
         <div className="game__vitals">
           <div className="game__flask">
             {artUrl('icon-flask') ? <img src={artUrl('icon-flask')} alt="" /> : <Icon name="health-potion" />}
@@ -650,7 +669,8 @@ export function GamePage() {
                 Settings
               </button>
             </div>
-            <section aria-label="Player duels">
+            <section className="game__duel-menu" aria-label="Player duels">
+              <h2>1v1 Duel</h2>
               {duel && <p role="status">{DUEL_TEXT[duel.phase](duel.opponent)}</p>}
               <div className="game__menu-buttons">
                 {duel?.phase === 'incoming' ? (
@@ -662,18 +682,20 @@ export function GamePage() {
                   <button type="button" className="btn btn--small" onClick={() => sendDuel({ t: 'duelCancel', id: duel.id })}>
                     {duel.phase === 'active' ? 'Forfeit Duel' : 'Cancel Challenge'}
                   </button>
-                ) : !!hud?.opponents.length && (
+                ) : !partyBusy && !!duelOptions.length && (
                   <>
-                    <select className="btn btn--small" aria-label="Duel opponent" value={opponentId} onChange={(event) => setOpponentId(Number(event.target.value))}>
+                    <select className="btn btn--small" aria-label="Duel opponent" value={duelOptions.some(({ id }) => id === opponentId) ? opponentId : 0} onChange={(event) => setOpponentId(Number(event.target.value))}>
                       <option value={0}>Choose a player</option>
-                      {hud.opponents.map(({ id, username }) => <option key={id} value={id}>{username}</option>)}
+                      {duelOptions.map(({ id, username }) => <option key={id} value={id}>{username}</option>)}
                     </select>
-                    <button type="button" className="btn btn--small" disabled={!hud.opponents.some(({ id }) => id === opponentId)}
+                    <button type="button" className="btn btn--small" disabled={!duelOptions.some(({ id }) => id === opponentId)}
                       onClick={() => sendDuel({ t: 'challenge', player: opponentId })}>Challenge</button>
                   </>
                 )}
               </div>
             </section>
+            <PartyMenu state={party} battle={partyBattle} parties={partyDirectory} online={hud?.opponents ?? []}
+              myId={hud?.me?.id} soloBusy={soloBusy} send={sendParty} />
             <dl className="game__keys">
               {controlsFor(device).map(({ action, label }) => (
                 <div key={action}>
